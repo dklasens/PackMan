@@ -9,11 +9,13 @@ public sealed record UpdateHistoryEntry(
     Guid Id, Guid RunId, DateTimeOffset StartedAt, DateTimeOffset? FinishedAt,
     SourceId Source, string PackageId, string Name, string? Repository, string BeforeVersion,
     string TargetVersion, string? InstalledVersion, HistoryOutcome Outcome, RestartState Restart,
-    string? Evidence, string? Message, string ToolPath, string Output)
+    string? Evidence, string? Message, string ToolPath, string Output,
+    string? Distribution = null, string? Architecture = null)
 {
+    public string SourceText => Distribution is null ? Source.ToString() : $"WSL · {Distribution} · APT";
     public string OutcomeText => Outcome + (Restart == RestartState.None ? "" : $" • restart {Restart.ToString().ToLowerInvariant()}");
     public string VersionText => $"{BeforeVersion} → {InstalledVersion ?? "not confirmed"} (requested {TargetVersion})";
-    public string Details => $"{Name} ({PackageId})\n{Source} / {Repository ?? "default repository"}\n{VersionText}\n"
+    public string Details => $"{Name} ({PackageId})\n{SourceText} / {Architecture ?? Repository ?? "default repository"}\n{VersionText}\n"
         + $"{OutcomeText}\n{StartedAt:g} — {FinishedAt:g}\n{ToolPath}\n{Evidence}\n{Message}\n\n{Output}";
 }
 

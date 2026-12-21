@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
@@ -15,52 +16,75 @@ public interface IElevationBroker
 {
     Task<ProcessResult> RunAsync(ProcessInvocation invocation,
         IProgress<ProcessOutputEvent>? output, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Whether approval keeps the current Windows account. On a standard account Windows asks for
+    /// another person's credentials, and commands would then run as that person instead.
+    /// </summary>
+    bool KeepsCurrentUser => true;
+    /// <summary>Starts an operation in which Windows asks for administrator approval at most once.</summary>
+    void BeginRun() { }
+    /// <summary>Asks for approval now rather than when the first elevated command starts.</summary>
+    Task PrepareAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+    /// <summary>Ends the operation and closes the elevated helper.</summary>
+    void EndRun() { }
 }
 
 public sealed class ElevationBroker : IElevationBroker, IDisposable
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private static readonly Regex SafePipeName = new("^[a-zA-Z0-9-]{1,80}$", RegexOptions.Compiled);
-    private static readonly TimeSpan HelperIdleTimeout = TimeSpan.FromMinutes(10);
+    // PackMan closes the pipe when an operation ends, which stops the helper immediately. The
+    // idle limit only covers long stretches of a run that need no administrator commands.
+    private static readonly TimeSpan HelperIdleTimeout = TimeSpan.FromMinutes(30);
     private static readonly TimeSpan HelperConnectTimeout = TimeSpan.FromMinutes(5);
     private const long MaxHelperLogBytes = 256 * 1024;
     private readonly SemaphoreSlim _sessionLock = new(1, 1);
+    private readonly Func<string, HelperHandle> _launch;
     private Session? _session;
+    private volatile bool _runActive;
+    private volatile bool _declined;
+
+    public ElevationBroker() : this(LaunchHelper) { }
+    internal ElevationBroker(Func<string, HelperHandle> launch) => _launch = launch;
+
+    public bool KeepsCurrentUser { get; } = ProcessRunner.IsCurrentProcessElevated || IsAdministratorAccount();
+
+    // An administrator's normal token carries the Administrators group as deny-only.
+    private static bool IsAdministratorAccount()
+    {
+        using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+        return identity.Claims.Any(claim => claim.Value == "S-1-5-32-544");
+    }
+
+    public void BeginRun()
+    {
+        _declined = false;
+        _runActive = true;
+    }
+
+    public async Task PrepareAsync(CancellationToken cancellationToken)
+    {
+        if (!ProcessRunner.IsCurrentProcessElevated) await GetSessionAsync(cancellationToken);
+    }
+
+    public void EndRun()
+    {
+        _runActive = false;
+        _declined = false;
+        Interlocked.Exchange(ref _session, null)?.Dispose();
+    }
 
     public async Task<ProcessResult> RunAsync(ProcessInvocation invocation,
         IProgress<ProcessOutputEvent>? output, CancellationToken cancellationToken)
     {
         var session = await GetSessionAsync(cancellationToken);
-        await session.Gate.WaitAsync(cancellationToken);
-        try
-        {
-            await WriteAsync(session.Pipe, session.WriteLock,
-                new BrokerMessage("run", Invocation: invocation), cancellationToken);
-            using var registration = cancellationToken.Register(() =>
-            {
-                try { WriteAsync(session.Pipe, session.WriteLock, new BrokerMessage("cancel"), CancellationToken.None).GetAwaiter().GetResult(); }
-                catch { }
-            });
-            while (await session.Reader.ReadLineAsync(CancellationToken.None) is { } line)
-            {
-                var message = JsonSerializer.Deserialize<BrokerMessage>(line, JsonOptions)
-                    ?? throw new InvalidOperationException("The elevated helper returned an invalid response.");
-                if (message.Type == "output" && message.Output is not null) output?.Report(message.Output);
-                if (message.Type == "complete" && message.Result is not null) return message.Result;
-                if (message.Type == "cancelled") throw new OperationCanceledException(cancellationToken);
-                if (message.Type == "error") throw new SourceException(SourceIssueKind.Command,
-                    message.Error ?? "The elevated command failed.");
-            }
-            throw new SourceException(SourceIssueKind.Command,
-                "The elevated helper stopped unexpectedly. Retry the update.");
-        }
-        finally { session.Gate.Release(); }
+        return await session.RunAsync(invocation, output, cancellationToken);
     }
 
     public void Dispose()
     {
-        _session?.Dispose();
-        _session = null;
+        EndRun();
         _sessionLock.Dispose();
     }
 
@@ -69,18 +93,21 @@ public sealed class ElevationBroker : IElevationBroker, IDisposable
         await _sessionLock.WaitAsync(cancellationToken);
         try
         {
-            if (_session is { } current && !current.Helper.HasExited && current.Pipe.IsConnected)
-                return current;
+            if (_session is { IsAlive: true } current) return current;
+            // One "No" covers the rest of the run; asking again for every package is what
+            // this session exists to avoid.
+            if (_runActive && _declined) throw new ElevationDeclinedException();
             _session?.Dispose();
-            _session = await StartSessionAsync(cancellationToken);
+            _session = null;
+            try { _session = await StartSessionAsync(cancellationToken); }
+            catch (ElevationDeclinedException) { _declined = true; throw; }
             return _session;
         }
         finally { _sessionLock.Release(); }
     }
 
-    private static async Task<Session> StartSessionAsync(CancellationToken cancellationToken)
+    private static HelperHandle LaunchHelper(string pipeName)
     {
-        var pipeName = $"packman-{Guid.NewGuid():N}";
         var executable = Environment.ProcessPath
             ?? throw new InvalidOperationException("PackMan executable path is unavailable.");
         var start = new ProcessStartInfo(executable)
@@ -91,16 +118,23 @@ public sealed class ElevationBroker : IElevationBroker, IDisposable
         };
         start.ArgumentList.Add("--elevated-helper");
         start.ArgumentList.Add(pipeName);
-        Process helper;
         try
         {
-            helper = Process.Start(start)
+            var helper = Process.Start(start)
                 ?? throw new InvalidOperationException("Could not start the elevated helper.");
+            return new(() => helper.HasExited, () => helper.Kill(entireProcessTree: true), helper.Dispose);
         }
         catch (Win32Exception ex) when (ex.NativeErrorCode is SourceSupport.ErrorCancelled)
         {
             throw new ElevationDeclinedException();
         }
+    }
+
+    private async Task<Session> StartSessionAsync(CancellationToken cancellationToken)
+    {
+        var pipeName = $"packman-{Guid.NewGuid():N}";
+        // Starting the helper blocks until the approval prompt is answered; keep the window responsive.
+        var helper = await Task.Run(() => _launch(pipeName), CancellationToken.None);
 
         // The helper owns the pipe server and only exists after UAC approval, so poll until it
         // has created the pipe instead of assuming it is ready.
@@ -111,7 +145,7 @@ public sealed class ElevationBroker : IElevationBroker, IDisposable
             while (true)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (helper.HasExited)
+                if (helper.HasExited())
                     throw new SourceException(SourceIssueKind.Command,
                         "The elevated helper stopped before accepting a connection. Retry the update.");
                 try
@@ -137,8 +171,8 @@ public sealed class ElevationBroker : IElevationBroker, IDisposable
         catch
         {
             client.Dispose();
-            try { if (!helper.HasExited) helper.Kill(entireProcessTree: true); } catch { }
-            helper.Dispose();
+            try { if (!helper.HasExited()) helper.Kill(); } catch { }
+            try { helper.Release(); } catch { }
             throw;
         }
     }
@@ -174,8 +208,10 @@ public sealed class ElevationBroker : IElevationBroker, IDisposable
         catch { }
     }
 
-    internal static async Task<int> RunHelperCoreAsync(string pipeName)
+    internal static async Task<int> RunHelperCoreAsync(string pipeName,
+        Func<ProcessInvocation, ProcessInvocation?>? authorize = null)
     {
+        authorize ??= ElevatedCommandPolicy.Authorize;
         // The helper is the pipe server. The pipe is ACL'd to this Windows account and carries
         // a Low mandatory label: without it the pipe inherits this process's High integrity and
         // MIC no-write-up rejects the unelevated PackMan client at connect time. The client is
@@ -188,54 +224,58 @@ public sealed class ElevationBroker : IElevationBroker, IDisposable
 
         using var reader = new StreamReader(server, Encoding.UTF8, false, 1024, leaveOpen: true);
         using var writeLock = new SemaphoreSlim(1, 1);
-        var progress = new DelegateProgress<ProcessOutputEvent>(item =>
-            WriteAsync(server, writeLock, new BrokerMessage("output", Output: item), CancellationToken.None)
-                .GetAwaiter().GetResult());
 
-        // Keep exactly one read pending for the lifetime of the pipe. Starting a new idle read
-        // after a command won the WhenAny race used to overlap the still-pending control read and
-        // terminate the helper with "The stream is currently in use" after its first command.
+        // Keep exactly one read pending for the lifetime of the pipe: overlapping reads on the
+        // same stream terminate the helper with "The stream is currently in use". Commands run
+        // concurrently and answer with the identifier of their request.
         var readTask = reader.ReadLineAsync();
-        Task<BrokerMessage>? runTask = null;
-        CancellationTokenSource? runCts = null;
-        while (true)
+        var running = new Dictionary<int, (Task Task, CancellationTokenSource Cancellation)>();
+        try
         {
-            if (runTask is null)
+            while (true)
             {
-                string? line;
-                try { line = await readTask.WaitAsync(HelperIdleTimeout); }
-                catch (TimeoutException) { return 0; }
+                foreach (var finished in running.Where(item => item.Value.Task.IsCompleted).ToList())
+                {
+                    running.Remove(finished.Key);
+                    finished.Value.Cancellation.Dispose();
+                }
+                if (running.Count == 0)
+                {
+                    try { await readTask.WaitAsync(HelperIdleTimeout); }
+                    catch (TimeoutException) { return 0; }
+                }
+                else await Task.WhenAny(running.Values.Select(item => item.Task).Append(readTask));
+                if (!readTask.IsCompleted) continue;
+
+                var line = await readTask;
                 if (line is null) return 0;
                 readTask = reader.ReadLineAsync();
-
                 var request = JsonSerializer.Deserialize<BrokerMessage>(line, JsonOptions);
-                if (request?.Type != "run" || request.Invocation is null) continue;
-
-                runCts = new CancellationTokenSource();
-                runTask = RunAndRespondAsync(request.Invocation, progress, runCts);
-                continue;
-            }
-
-            var completed = await Task.WhenAny(runTask, readTask);
-            if (completed == readTask)
-            {
-                var controlLine = await readTask;
-                if (controlLine is null)
+                if (request is null) continue;
+                if (request.Type == "cancel")
                 {
-                    runCts!.Cancel();
-                    try { await runTask; } catch { }
-                    return 0;
+                    if (running.TryGetValue(request.Id, out var target)) target.Cancellation.Cancel();
+                    continue;
                 }
-                readTask = reader.ReadLineAsync();
-                var control = JsonSerializer.Deserialize<BrokerMessage>(controlLine, JsonOptions);
-                if (control?.Type == "cancel") runCts!.Cancel();
-                continue;
+                if (request.Type != "run" || request.Invocation is null
+                    || (running.TryGetValue(request.Id, out var existing) && !existing.Task.IsCompleted)) continue;
+                if (running.Remove(request.Id, out var previous)) previous.Cancellation.Dispose();
+                if (authorize(request.Invocation) is not { } invocation)
+                {
+                    await WriteAsync(server, writeLock, new BrokerMessage("error", request.Id,
+                        Error: "The elevated helper only runs PackMan's own package-manager commands."), CancellationToken.None);
+                    continue;
+                }
+                var cancellation = new CancellationTokenSource();
+                running[request.Id] = (RunAndRespondAsync(request.Id, invocation, server, writeLock, cancellation.Token), cancellation);
             }
-
-            await WriteAsync(server, writeLock, await runTask, CancellationToken.None);
-            runCts!.Dispose();
-            runCts = null;
-            runTask = null;
+        }
+        finally
+        {
+            // The client is gone or idle: stop anything still running before exiting.
+            foreach (var item in running.Values) item.Cancellation.Cancel();
+            try { await Task.WhenAll(running.Values.Select(item => item.Task)); } catch { }
+            foreach (var item in running.Values) item.Cancellation.Dispose();
         }
     }
 
@@ -311,16 +351,28 @@ public sealed class ElevationBroker : IElevationBroker, IDisposable
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipeHandle, out uint clientProcessId);
 
-    private static async Task<BrokerMessage> RunAndRespondAsync(ProcessInvocation invocation,
-        IProgress<ProcessOutputEvent> progress, CancellationTokenSource cts)
+    private static async Task RunAndRespondAsync(int id, ProcessInvocation invocation, Stream stream,
+        SemaphoreSlim writeLock, CancellationToken cancellationToken)
     {
-        try
+        await Task.Yield();
+        var progress = new DelegateProgress<ProcessOutputEvent>(item =>
         {
-            var result = await ProcessRunner.RunLocalAsync(invocation, progress, cts.Token);
-            return new("complete", Result: result);
-        }
-        catch (OperationCanceledException) { return new("cancelled"); }
-        catch (Exception ex) { return new("error", Error: ex.Message); }
+            // A closed pipe must not surface as an unhandled exception on the output thread.
+            try
+            {
+                WriteAsync(stream, writeLock, new BrokerMessage("output", id, Output: item), CancellationToken.None)
+                    .GetAwaiter().GetResult();
+            }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException) { }
+        });
+        BrokerMessage response;
+        try { response = new("complete", id, Result: await ProcessRunner.RunLocalAsync(invocation, progress, cancellationToken)); }
+        catch (OperationCanceledException) { response = new("cancelled", id); }
+        catch (SourceException ex) { response = new("error", id, Error: ex.Message, ErrorKind: ex.Kind); }
+        catch (TimeoutException ex) { response = new("timeout", id, Error: ex.Message); }
+        catch (Exception ex) { response = new("error", id, Error: ex.Message); }
+        try { await WriteAsync(stream, writeLock, response, CancellationToken.None); }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException) { }
     }
 
     private static async Task WriteAsync(Stream stream, SemaphoreSlim writeLock,
@@ -335,33 +387,111 @@ public sealed class ElevationBroker : IElevationBroker, IDisposable
         finally { writeLock.Release(); }
     }
 
+    internal sealed record HelperHandle(Func<bool> HasExited, Action Kill, Action Release);
+
     private sealed class Session : IDisposable
     {
-        public Session(Process helper, NamedPipeClientStream pipe)
+        private readonly HelperHandle _helper;
+        private readonly NamedPipeClientStream _pipe;
+        private readonly SemaphoreSlim _writeLock = new(1, 1);
+        private readonly ConcurrentDictionary<int, PendingCommand> _pending = new();
+        private volatile bool _closed;
+        private int _lastId;
+
+        public Session(HelperHandle helper, NamedPipeClientStream pipe)
         {
-            Helper = helper;
-            Pipe = pipe;
-            Reader = new StreamReader(pipe, Encoding.UTF8, false, 1024, leaveOpen: true);
+            _helper = helper;
+            _pipe = pipe;
+            _ = Task.Run(ReadResponsesAsync);
         }
 
-        public Process Helper { get; }
-        public NamedPipeClientStream Pipe { get; }
-        public StreamReader Reader { get; }
-        public SemaphoreSlim Gate { get; } = new(1, 1);
-        public SemaphoreSlim WriteLock { get; } = new(1, 1);
+        public bool IsAlive
+        {
+            get
+            {
+                try { return !_closed && _pipe.IsConnected && !_helper.HasExited(); }
+                catch { return false; }
+            }
+        }
+
+        public async Task<ProcessResult> RunAsync(ProcessInvocation invocation,
+            IProgress<ProcessOutputEvent>? output, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var id = Interlocked.Increment(ref _lastId);
+            var command = new PendingCommand(output);
+            _pending[id] = command;
+            try
+            {
+                if (_closed) throw Stopped();
+                // Never cancel a write part-way: a truncated message would corrupt the shared pipe.
+                try { await WriteAsync(_pipe, _writeLock, new BrokerMessage("run", id, invocation), CancellationToken.None); }
+                catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException) { throw Stopped(); }
+                using var registration = cancellationToken.Register(() => _ = CancelAsync(id));
+                var message = await command.Completion.Task;
+                return message.Type switch
+                {
+                    "complete" when message.Result is not null => message.Result,
+                    "cancelled" => throw new OperationCanceledException(cancellationToken),
+                    "timeout" => throw new TimeoutException(message.Error),
+                    _ => throw new SourceException(message.ErrorKind ?? SourceIssueKind.Command,
+                        message.Error ?? "The elevated command failed."),
+                };
+            }
+            finally { _pending.TryRemove(id, out _); }
+        }
+
+        private async Task CancelAsync(int id)
+        {
+            try { await WriteAsync(_pipe, _writeLock, new BrokerMessage("cancel", id), CancellationToken.None).ConfigureAwait(false); }
+            catch { }
+        }
+
+        private async Task ReadResponsesAsync()
+        {
+            try
+            {
+                using var reader = new StreamReader(_pipe, Encoding.UTF8, false, 1024, leaveOpen: true);
+                while (await reader.ReadLineAsync().ConfigureAwait(false) is { } line)
+                {
+                    var message = JsonSerializer.Deserialize<BrokerMessage>(line, JsonOptions);
+                    if (message is null || !_pending.TryGetValue(message.Id, out var command)) continue;
+                    if (message.Type != "output") command.Completion.TrySetResult(message);
+                    else if (message.Output is not null) command.Output?.Report(message.Output);
+                }
+            }
+            catch { }
+            finally
+            {
+                _closed = true;
+                foreach (var command in _pending.Values) command.Completion.TrySetException(Stopped());
+            }
+        }
+
+        private static SourceException Stopped() => new(SourceIssueKind.Command,
+            "The elevated helper stopped unexpectedly. Retry the update.");
 
         public void Dispose()
         {
-            try { Reader.Dispose(); } catch { }
-            try { Pipe.Dispose(); } catch { }
-            Helper.Dispose();
+            _closed = true;
+            try { _pipe.Dispose(); } catch { }
+            try { _helper.Release(); } catch { }
+        }
+
+        private sealed class PendingCommand(IProgress<ProcessOutputEvent>? output)
+        {
+            public IProgress<ProcessOutputEvent>? Output { get; } = output;
+            public TaskCompletionSource<BrokerMessage> Completion { get; } =
+                new(TaskCreationOptions.RunContinuationsAsynchronously);
         }
     }
 
     private sealed record BrokerMessage(
         string Type,
+        int Id = 0,
         ProcessInvocation? Invocation = null,
         ProcessOutputEvent? Output = null,
         ProcessResult? Result = null,
-        string? Error = null);
+        string? Error = null,
+        SourceIssueKind? ErrorKind = null);
 }

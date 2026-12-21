@@ -55,7 +55,7 @@ public partial class SourceState : ObservableObject
     }
 }
 
-public enum AppOperationKind { Idle, Scanning, Updating, Installing, CleaningCache, Cancelling, UpdatingApp, InspectingCache, InspectingPackage }
+public enum AppOperationKind { Idle, Scanning, Updating, Installing, CleaningCache, Cancelling, UpdatingApp, InspectingCache, InspectingPackage, DiscoveringWsl, RefreshingWsl }
 public enum ScanSummaryKind
 {
     NotStarted,

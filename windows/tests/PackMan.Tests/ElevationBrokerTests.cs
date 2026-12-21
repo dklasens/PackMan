@@ -11,7 +11,7 @@ public sealed class ElevationBrokerTests
     public async Task HelperProcessesMultipleCommandsOnOneConnection()
     {
         var pipeName = $"packman-{Guid.NewGuid():N}";
-        var helperTask = ElevationBroker.RunHelperCoreAsync(pipeName);
+        var helperTask = ElevationBroker.RunHelperCoreAsync(pipeName, invocation => invocation);
         await using var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut,
             PipeOptions.Asynchronous);
         await client.ConnectAsync(5_000);

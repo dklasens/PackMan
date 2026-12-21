@@ -174,6 +174,7 @@ public partial class MainViewModel
     {
         var entries = HistoryEntries.Select(e => e with {
             Name = DiagnosticRedactor.Redact(e.Name), PackageId = DiagnosticRedactor.Redact(e.PackageId),
+            Distribution = e.Distribution is null ? null : DiagnosticRedactor.Redact(e.Distribution),
             Repository = DiagnosticRedactor.Redact(e.Repository), ToolPath = DiagnosticRedactor.Redact(e.ToolPath),
             Output = DiagnosticRedactor.Redact(e.Output), Message = DiagnosticRedactor.Redact(e.Message),
             Evidence = DiagnosticRedactor.Redact(e.Evidence) });

@@ -135,7 +135,8 @@
                                         <MenuItem Header="Package details" Command="{Binding Data.ShowPackageDetailsCommand, Source={StaticResource VmProxy}}" CommandParameter="{Binding}" />
                                         <MenuItem Header="Verify again" Command="{Binding Data.VerifyAgainCommand, Source={StaticResource VmProxy}}" CommandParameter="{Binding}" />
                                         <MenuItem Header="Update / Retry" Command="{Binding Data.UpdateSingleCommand, Source={StaticResource VmProxy}}" CommandParameter="{Binding}" />
-                                        <MenuItem Header="Retry as administrator" Command="{Binding Data.RetryElevatedCommand, Source={StaticResource VmProxy}}" CommandParameter="{Binding}" />
+                                        <MenuItem Header="Retry as administrator" Command="{Binding Data.RetryElevatedCommand, Source={StaticResource VmProxy}}" CommandParameter="{Binding}"
+                                                  Visibility="{Binding SupportsWindowsElevation, Converter={StaticResource BoolToVis}}" />
                                         <Separator />
                                         <MenuItem Header="Ignore This Update" Command="{Binding Data.IgnoreUpdateVersionCommand, Source={StaticResource VmProxy}}" CommandParameter="{Binding}" />
                                         <MenuItem Header="Ignore Package (All Versions)" Command="{Binding Data.IgnorePackageCommand, Source={StaticResource VmProxy}}" CommandParameter="{Binding}" />
@@ -158,7 +159,7 @@
                             </DataGridTemplateColumn.CellTemplate>
                         </DataGridTemplateColumn>
                         <DataGridTextColumn Header="Name" Binding="{Binding Name}" SortMemberPath="Name" Width="2*" />
-                        <DataGridTextColumn Header="Source" Binding="{Binding Source}" SortMemberPath="Source" Width="110" />
+                        <DataGridTextColumn Header="Source" Binding="{Binding Source}" SortMemberPath="Source" Width="1.4*" MinWidth="110" />
                         <DataGridTextColumn Header="Current" Binding="{Binding CurrentVersion}" SortMemberPath="CurrentVersion" Width="*" />
                         <DataGridTextColumn Header="Available" Binding="{Binding AvailableVersion}" SortMemberPath="AvailableVersion" Width="*" />
                         <DataGridTemplateColumn Header="Status" SortMemberPath="StatusTitle" Width="130">
@@ -235,6 +236,10 @@
                     <ui:Button DockPanel.Dock="Right" Content="Retry failed" Command="{Binding RetryFailedCommand}" />
                     <TextBlock Text="{Binding UpdateSummaryText}" TextWrapping="Wrap" VerticalAlignment="Center" />
                 </DockPanel>
+                <ProgressBar AutomationProperties.AutomationId="updateProgress" AutomationProperties.Name="Update progress"
+                             Height="3" Minimum="0" Maximum="{Binding OperationTotal}"
+                             Value="{Binding UpdatesFinished, Mode=OneWay}"
+                             Visibility="{Binding IsUpdating, Converter={StaticResource BoolToVis}}" />
             <StatusBar>
                 <TextBlock Text="{Binding StatusText}" Margin="8,2" />
                 <Separator />

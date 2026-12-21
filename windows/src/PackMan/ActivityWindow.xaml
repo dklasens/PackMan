@@ -76,7 +76,7 @@
                         <DataGrid.Columns>
                             <DataGridTextColumn Header="Started" Binding="{Binding StartedAt, StringFormat=g}" Width="150" />
                             <DataGridTextColumn Header="Package" Binding="{Binding Name}" Width="*" />
-                            <DataGridTextColumn Header="Source" Binding="{Binding Source}" Width="95" />
+                        <DataGridTextColumn Header="Source" Binding="{Binding SourceText}" Width="155" />
                             <DataGridTextColumn Header="Outcome" Binding="{Binding OutcomeText}" Width="180" />
                         </DataGrid.Columns>
                     </DataGrid>

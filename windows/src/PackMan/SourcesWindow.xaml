@@ -31,6 +31,18 @@
                         <TextBlock Text="These may already be current. Enabling this permits their selected updates to reinstall them. Scan again after changing this choice."
                             TextWrapping="Wrap" Margin="24,5,0,0" />
                     </StackPanel>
+                    <Border Padding="18,12" BorderThickness="0,1,0,0" BorderBrush="#18000000"
+                            Visibility="{Binding ShowWslDiscovery, Converter={StaticResource BoolToVis}}">
+                        <StackPanel>
+                            <TextBlock Text="WSL2 distributions" FontWeight="SemiBold" />
+                            <TextBlock Text="Ubuntu and Debian APT sources are opt-in. Scanning an enabled stopped distribution may start it. Refresh APT indexes separately for current results."
+                                       TextWrapping="Wrap" Margin="0,5,0,8" />
+                            <ui:Button AutomationProperties.AutomationId="discoverWslButton" Content="Discover WSL2 distributions"
+                                       Command="{Binding DiscoverWslCommand}" HorizontalAlignment="Left"
+                                       IsEnabled="{Binding IsBusy, Converter={StaticResource InverseBool}}" />
+                            <TextBlock Text="{Binding WslDiscoveryStatus}" TextWrapping="Wrap" Margin="0,6,0,0" />
+                        </StackPanel>
+                    </Border>
                     <ItemsControl ItemsSource="{Binding SourceOptions}">
                     <ItemsControl.ItemTemplate>
                         <DataTemplate>
@@ -39,7 +51,9 @@
                                     <Grid.ColumnDefinitions><ColumnDefinition Width="165" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                     <CheckBox Grid.Column="0" Content="{Binding Name}" IsChecked="{Binding IsEnabled, Mode=TwoWay}"
                                               IsEnabled="{Binding DataContext.IsBusy, ElementName=Root, Converter={StaticResource InverseBool}}"
-                                              FontWeight="SemiBold" VerticalAlignment="Top" Margin="0,4,12,0" />
+                                              FontWeight="SemiBold" VerticalAlignment="Top" Margin="0,4,12,0">
+                                        <CheckBox.ContentTemplate><DataTemplate><TextBlock Text="{Binding}" TextWrapping="Wrap" /></DataTemplate></CheckBox.ContentTemplate>
+                                    </CheckBox>
                                     <StackPanel Grid.Column="1" Margin="0,0,14,0">
                                         <TextBlock Text="{Binding StatusText}" />
                                         <TextBlock Text="{Binding ExecutablePath}" FontFamily="Consolas" FontSize="11"
@@ -47,6 +61,8 @@
                                                    ToolTip="{Binding ExecutablePath}" Margin="0,4,0,0" />
                                         <TextBlock Text="{Binding VersionAndOrigin}" FontSize="11"
                                                    Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                        <TextBlock Text="{Binding EnvironmentText}" FontSize="11" TextWrapping="Wrap"
+                                                   Visibility="{Binding IsWsl, Converter={StaticResource BoolToVis}}" />
                                         <TextBlock Text="{Binding IssueText}" FontSize="11" TextWrapping="Wrap" Foreground="#FFF59E0B" Margin="0,4,0,0" />
                                         <TextBlock Text="{Binding RecoveryText}" FontSize="11" TextWrapping="Wrap"
                                                    Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
@@ -57,7 +73,12 @@
                                                    Visibility="{Binding CanInstall, Converter={StaticResource BoolToVis}}" Margin="0,0,0,5"
                                                    ToolTip="Download and install this package manager" />
                                         <ui:Button Content="Choose…" Command="{Binding DataContext.ChooseExecutableCommand, ElementName=Root}"
-                                                   CommandParameter="{Binding}" Margin="0,0,0,5" />
+                                                   CommandParameter="{Binding}" Margin="0,0,0,5"
+                                                   Visibility="{Binding CanChooseExecutable, Converter={StaticResource BoolToVis}}" />
+                                        <ui:Button Content="Refresh APT indexes" Command="{Binding DataContext.RefreshWslIndexesCommand, ElementName=Root}"
+                                                   CommandParameter="{Binding}" Margin="0,0,0,5"
+                                                   IsEnabled="{Binding CanRefreshWsl}"
+                                                   Visibility="{Binding IsWsl, Converter={StaticResource BoolToVis}}" />
                                         <ui:Button Content="Use Automatic" Command="{Binding DataContext.UseAutomaticCommand, ElementName=Root}"
                                                    CommandParameter="{Binding}" Visibility="{Binding HasOverride, Converter={StaticResource BoolToVis}}" Margin="0,0,0,5" />
                                         <ui:Button Content="Installation Help" Tag="{Binding Descriptor.InstallationUrl}" Click="InstallationHelp_Click"

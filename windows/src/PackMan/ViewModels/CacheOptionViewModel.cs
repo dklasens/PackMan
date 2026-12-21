@@ -7,6 +7,7 @@ public partial class CacheOptionViewModel(IPackageSource source) : ObservableObj
 {
     public IPackageSource Source { get; } = source;
     public SourceId Id => Source.Id;
+    public SourceInstanceKey Key => Source.InstanceKey;
     public string Name => Source.Name;
     public string Scope => CacheInspector.ScopeFor(Id);
     [ObservableProperty] private bool _isSelected = true;

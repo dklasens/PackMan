@@ -18,7 +18,8 @@ public sealed record ProcessInvocation(
     IReadOnlyDictionary<string, string>? Environment = null,
     TimeSpan? Timeout = null,
     bool Elevated = false,
-    int? MaxCapturedOutputChars = null);
+    int? MaxCapturedOutputChars = null,
+    bool DetectTextEncoding = false);
 
 public interface IProcessRunner
 {
@@ -87,6 +88,8 @@ public sealed class ProcessRunner(IElevationBroker elevationBroker) : IProcessRu
                 ex.NativeErrorCode is 5 or 740);
         }
 
+        if (invocation.DetectTextEncoding)
+            return await CaptureEncodedAsync(process, invocation, output, cancellationToken);
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
         var timeout = invocation.Timeout ?? DefaultTimeout;
@@ -109,6 +112,52 @@ public sealed class ProcessRunner(IElevationBroker elevationBroker) : IProcessRu
 
         lock (sync)
             return new ProcessResult(process.ExitCode, stdout.ToString(), stderr.ToString());
+    }
+
+    // WSL management output may be UTF-16LE without a BOM, while Linux commands
+    // usually emit UTF-8. Read bytes for these non-interactive commands only.
+    private static async Task<ProcessResult> CaptureEncodedAsync(Process process, ProcessInvocation invocation,
+        IProgress<ProcessOutputEvent>? output, CancellationToken cancellationToken)
+    {
+        var timeout = invocation.Timeout ?? DefaultTimeout;
+        using var deadline = new CancellationTokenSource(timeout);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
+        using var stdout = new MemoryStream();
+        using var stderr = new MemoryStream();
+        var readOut = process.StandardOutput.BaseStream.CopyToAsync(stdout, linked.Token);
+        var readErr = process.StandardError.BaseStream.CopyToAsync(stderr, linked.Token);
+        try
+        {
+            await Task.WhenAll(process.WaitForExitAsync(linked.Token), readOut, readErr).WaitAsync(linked.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            TryKill(process);
+            if (deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+                throw new TimeoutException($"'{Path.GetFileName(invocation.FileName)}' timed out.");
+            throw;
+        }
+        var outText = DecodeProcessText(stdout.ToArray());
+        var errText = DecodeProcessText(stderr.ToArray());
+        foreach (var line in outText.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            output?.Report(new(ProcessOutputStream.StandardOutput, line.TrimEnd('\r')));
+        foreach (var line in errText.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            output?.Report(new(ProcessOutputStream.StandardError, line.TrimEnd('\r')));
+        return new(process.ExitCode, outText, errText);
+    }
+
+    internal static string DecodeProcessText(byte[] bytes)
+    {
+        if (bytes.Length >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe)
+            return Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2);
+        if (bytes.Length >= 2 && bytes[0] == 0xfe && bytes[1] == 0xff)
+            return Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2);
+        var evenNull = 0; var oddNull = 0;
+        for (var index = 0; index < Math.Min(bytes.Length, 2048); index++)
+            if (bytes[index] == 0) { if (index % 2 == 0) evenNull++; else oddNull++; }
+        if (bytes.Length % 2 == 0 && oddNull >= 2 && oddNull > evenNull * 2) return Encoding.Unicode.GetString(bytes);
+        if (bytes.Length % 2 == 0 && evenNull >= 2 && evenNull > oddNull * 2) return Encoding.BigEndianUnicode.GetString(bytes);
+        return Encoding.UTF8.GetString(bytes).TrimStart('\uFEFF');
     }
 
     private static void AppendCaptured(StringBuilder buffer, string line, int? limit)

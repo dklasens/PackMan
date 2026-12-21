@@ -49,6 +49,14 @@ public sealed class ChocoSource : PackageSourceBase
     }
 
     public override bool SupportsCacheClear => true;
+    public override bool UsesWindowsInstaller(IReadOnlyList<UpdateRequest> requests) => true;
+    public override bool RunsAlone(UpdateRequest request) =>
+        request.PackageId.Equals("chocolatey", StringComparison.OrdinalIgnoreCase);
+
+    // Every Chocolatey upgrade writes to the machine-wide installation.
+    public override Task<IReadOnlySet<string>> PlanElevationAsync(IReadOnlyList<UpdateRequest> requests,
+        ToolContext context, CancellationToken cancellationToken = default) =>
+        Task.FromResult<IReadOnlySet<string>>(requests.Select(r => r.Identity).ToHashSet(StringComparer.OrdinalIgnoreCase));
 
     public override async Task<IReadOnlyDictionary<string, UpdateVerification>> VerifyAsync(
         IReadOnlyList<UpdateRequest> requests, ToolContext context, CancellationToken cancellationToken = default)
@@ -106,18 +114,20 @@ public sealed class ChocoSource : PackageSourceBase
         var environment = context.Environment.ToDictionary(pair => pair.Key, pair => pair.Value,
             StringComparer.OrdinalIgnoreCase);
         environment["PACKMAN_CHOCO_CACHE_PATHS"] = string.Join('\n', locations);
-        const string script =
-            "$paths = $env:PACKMAN_CHOCO_CACHE_PATHS -split '\\r?\\n'; " +
-            "foreach ($path in $paths) { " +
-            "if ($path -and (Test-Path -LiteralPath $path -PathType Container)) { " +
-            "Get-ChildItem -LiteralPath $path -Force -ErrorAction Stop | " +
-            "Remove-Item -Recurse -Force -ErrorAction Stop } }";
         var result = await Runner.RunAsync(new ProcessInvocation("powershell.exe",
-            ["-NoProfile", "-Command", script], environment, TimeSpan.FromMinutes(2), Elevated: true),
+            CacheCleanupArguments, environment, TimeSpan.FromMinutes(2), Elevated: true),
             output, cancellationToken);
         if (!result.Success) throw SourceSupport.CommandFailure("Clearing the Chocolatey machine cache", result);
         return $"Cleared {locations.Count} Chocolatey cache location{(locations.Count == 1 ? "" : "s")}.";
     }
+
+    // The elevated helper accepts exactly this script; the paths travel in the environment.
+    internal static readonly IReadOnlyList<string> CacheCleanupArguments = ["-NoProfile", "-Command",
+        "$paths = $env:PACKMAN_CHOCO_CACHE_PATHS -split '\\r?\\n'; " +
+        "foreach ($path in $paths) { " +
+        "if ($path -and (Test-Path -LiteralPath $path -PathType Container)) { " +
+        "Get-ChildItem -LiteralPath $path -Force -ErrorAction Stop | " +
+        "Remove-Item -Recurse -Force -ErrorAction Stop } }"];
 
     internal static string? ParseCacheLocation(string output)
     {

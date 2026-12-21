@@ -7,6 +7,16 @@ public sealed class WingetSource(IToolResolver resolver, IProcessRunner runner, 
 {
     private const int InstallCancelledByUser = unchecked((int)0x8A15010C);
     private const int InstallTechnologyChanged = unchecked((int)0x8A15002B);
+    private const int NoInstalledPackageFound = unchecked((int)0x8A150014);
+    private const int InstallerProhibitsElevation = unchecked((int)0x8A150056);
+    // The limits include time spent waiting for another WinGet installation to finish. An
+    // elevated run cannot stall on an unanswered approval prompt, so it can wait longer.
+    private static readonly TimeSpan ElevatedUpdateTimeout = TimeSpan.FromMinutes(60);
+    private static readonly TimeSpan UpdateTimeout = TimeSpan.FromMinutes(30);
+    // These installers run for many minutes; everything else should not wait behind them.
+    private static readonly string[] LargePackages = ["Microsoft.VisualStudio.Community", "Microsoft.VisualStudio.Professional",
+        "Microsoft.VisualStudio.Enterprise", "Microsoft.VisualStudio.BuildTools", "Microsoft.VisualStudio.20",
+        "Microsoft.WindowsSDK", "Microsoft.WindowsWDK", "Microsoft.WindowsADK"];
 
     public override SourceDescriptor Descriptor { get; } = new(
         SourceId.Winget, "WinGet", ToolId.Winget, "winget",
@@ -56,6 +66,34 @@ public sealed class WingetSource(IToolResolver resolver, IProcessRunner runner, 
 
     public override bool SupportsCacheClear => true;
 
+    // Overlapping runs download in parallel. WinGet holds its own cross-process lock while an
+    // installer is running, so installations that must not overlap still happen one at a time.
+    public override int MaxParallelUpdates => 3;
+    public override bool UsesWindowsInstaller(IReadOnlyList<UpdateRequest> requests) => true;
+    public override int UpdateOrder(UpdateRequest request) =>
+        LargePackages.Any(prefix => request.PackageId.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) ? 1 : 0;
+    // Replacing App Installer terminates every running winget process.
+    public override bool RunsAlone(UpdateRequest request) =>
+        request.PackageId.Equals("Microsoft.AppInstaller", StringComparison.OrdinalIgnoreCase);
+
+    public override async Task<IReadOnlySet<string>> PlanElevationAsync(IReadOnlyList<UpdateRequest> requests,
+        ToolContext context, CancellationToken cancellationToken = default)
+    {
+        var result = await Runner.RunAsync(new ProcessInvocation(context.ExecutablePath,
+            Arguments(context, "list", "--scope", "machine", "--accept-source-agreements", "--disable-interactivity"),
+            context.Environment, TimeSpan.FromMinutes(1)), cancellationToken: cancellationToken);
+        if (!result.Success && result.ExitCode != NoInstalledPackageFound)
+            throw SourceSupport.CommandFailure("winget list", result);
+        var machine = WingetUpgradeParser.Parse(result.StdOut, installed: true).Rows;
+        return requests
+            // Microsoft Store packages install through a Windows service and need no approval.
+            .Where(request => !string.Equals(request.Repository, "msstore", StringComparison.OrdinalIgnoreCase))
+            .Where(request => machine.Any(row => row.IdentityTruncated
+                ? request.PackageId.StartsWith(row.Id, StringComparison.OrdinalIgnoreCase)
+                : request.PackageId.Equals(row.Id, StringComparison.OrdinalIgnoreCase)))
+            .Select(request => request.Identity).ToHashSet(StringComparer.OrdinalIgnoreCase);
+    }
+
     public override async Task<string> ClearCacheAsync(ToolContext context,
         IProgress<ProcessOutputEvent>? output = null, CancellationToken cancellationToken = default)
     {
@@ -77,9 +115,11 @@ public sealed class WingetSource(IToolResolver resolver, IProcessRunner runner, 
         if (request.AllowUnknownVersion) args.Add("--include-unknown");
         var result = await Runner.RunAsync(new ProcessInvocation(context.ExecutablePath,
             Arguments(context, [.. args]),
-            context.Environment, TimeSpan.FromMinutes(15), request.Elevated), output, cancellationToken);
+            context.Environment, request.Elevated ? ElevatedUpdateTimeout : UpdateTimeout, request.Elevated), output, cancellationToken);
         if (result.ExitCode == InstallCancelledByUser)
             throw new PackageUpdateCanceledException("The installer was cancelled by the user.");
+        if (result.ExitCode == InstallerProhibitsElevation)
+            throw new ElevationProhibitedException($"{request.Name}'s installer does not support administrator mode.");
         if (result.ExitCode == InstallTechnologyChanged)
             throw new SourceException(SourceIssueKind.Configuration,
                 "WinGet cannot upgrade this package because the new version uses a different install technology. " +
@@ -187,7 +227,7 @@ public static class WingetUpgradeParser
         {
             if (string.IsNullOrWhiteSpace(line)) continue;
             if (line.TrimStart().StartsWith("-")) continue;
-            if (Regex.IsMatch(line.Trim(), @"^\d+ (upgrades? available\.|package\(s\) have pins.*)$")) continue;
+            if (Regex.IsMatch(line.Trim(), @"^\d+ (upgrades? available\.|package\(s\) have (?:pins|version numbers that cannot be determined).*)$")) continue;
             if (line.Length <= starts[2]) { rejected++; continue; }
             var name = Slice(line, starts[0], starts[1]);
             var id = Slice(line, starts[1], starts[2]);

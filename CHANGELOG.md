@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.11 — 2026-12-22
+
+### Windows
+
+- Ask for administrator approval once at the start of an update run instead of once per installer. Declining skips only the updates that need it.
+- Run several elevated commands over one helper session, restrict the helper to PackMan's own package-manager commands, and close it when the run ends.
+- Overlap up to three WinGet updates, update independent sources side by side, and start very large installers last.
+- Show live update progress in the status bar.
+- Add Microsoft Store (through Microsoft's preview command line) and Rustup sources.
+- Stop reporting WinGet's unknown-version note as an unreadable record.
+- Add opt-in APT package management inside Ubuntu and Debian WSL2 distributions.
+
+macOS remains at v1.10.
+
+[Release notes and downloads](https://github.com/dklasens/PackMan/releases/tag/v1.11)
+
 ## 1.9.2 — 2026-11-26
 
 ### Windows

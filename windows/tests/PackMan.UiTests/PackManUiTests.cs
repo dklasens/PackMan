@@ -61,6 +61,39 @@ public sealed class PackManUiTests
 
     [Fact]
     [Trait("Category", "UI")]
+    public void RunningUpdatesShowLiveProgress()
+    {
+        using var session = Launch("slowUpdate");
+        session.Button("scanCancelButton").Invoke();
+        Assert.True(WaitFor(() => session.Window.FindFirstDescendant(cf => cf.ByText("Alpha Tool")) is not null));
+        session.Button("updateSelectedButton").Invoke();
+        Assert.True(WaitFor(() => session.Window.FindAllDescendants().Any(e => e.Name.StartsWith("Updating • 0 of 2 done"))));
+        Assert.NotNull(session.Window.FindFirstDescendant(cf => cf.ByAutomationId("updateProgress")));
+        Assert.True(WaitFor(() => session.Window.FindAllDescendants().Any(e => e.Name.StartsWith("Updating • 1 of 2 done"))));
+        Assert.True(WaitFor(() => session.Window.FindFirstDescendant(cf => cf.ByText("Updates Completed")) is not null));
+    }
+
+    [Fact]
+    [Trait("Category", "UI")]
+    public void WslDiscoveryShowsDistinctOptInDistributionRows()
+    {
+        using var session = Launch("wsl");
+        session.Button("sourcesButton").Invoke();
+        Window? sources = null;
+        Assert.True(WaitFor(() =>
+        {
+            sources = session.Application.GetAllTopLevelWindows(session.Automation)
+                .FirstOrDefault(w => w.FindFirstDescendant(cf => cf.ByAutomationId("discoverWslButton")) is not null);
+            return sources is not null;
+        }));
+        sources!.FindFirstDescendant(cf => cf.ByAutomationId("discoverWslButton"))!.AsButton().Invoke();
+        Assert.True(WaitFor(() => sources.FindFirstDescendant(cf => cf.ByText("WSL · Ubuntu Synthetic · APT")) is not null
+            && sources.FindFirstDescendant(cf => cf.ByText("WSL · Debian Synthetic · APT")) is not null));
+        Assert.NotNull(sources.FindFirstDescendant(cf => cf.ByText("Found 2 WSL2 distribution(s) to opt into.")));
+    }
+
+    [Fact]
+    [Trait("Category", "UI")]
     public void SourcesDialogShowsResolvedExecutable()
     {
         using var session = Launch("updates");

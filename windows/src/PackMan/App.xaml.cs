@@ -49,11 +49,14 @@ public partial class App : Application
         {
             services.AddSingleton<ISettingsService, UiTestSettings>();
             services.AddSingleton<IPackageSource>(new UiTestPackageSource(scenario));
+            if (scenario == "wsl") services.AddSingleton<IWslDiscoveryService, UiTestWslDiscovery>();
         }
         else
         {
             services.AddSingleton<ISettingsService, SettingsService>();
             services.AddSingleton<IAppUpdateService, AppUpdateService>();
+            services.AddSingleton<IWslTerminalRunner, WslTerminalRunner>();
+            services.AddSingleton<IWslDiscoveryService, WslDiscoveryService>();
             services.AddSingleton<IPackageSource, WingetSource>();
             services.AddSingleton<IPackageSource, ChocoSource>();
             services.AddSingleton<IPackageSource, ScoopSource>();
@@ -61,6 +64,8 @@ public partial class App : Application
             services.AddSingleton<IPackageSource, PipSource>();
             services.AddSingleton<IPackageSource, PipxSource>();
             services.AddSingleton<IPackageSource, DotnetSource>();
+            services.AddSingleton<IPackageSource, StoreSource>();
+            services.AddSingleton<IPackageSource, RustupSource>();
         }
         services.AddSingleton<MainViewModel>();
         services.AddSingleton<MainWindow>();

@@ -7,11 +7,11 @@ PackMan has two native streams sharing one repo:
 - **`windows/`** — PackMan for Windows, built with WPF on .NET 10
 - **`macos/`** — SwiftUI (native macOS app)
 
-## Latest releases: Windows v1.9.2 and macOS v1.10
+## Latest releases: Windows v1.11 and macOS v1.10
 
-Windows 1.9.2 improves scan accuracy, package recovery, repository-scoped ignore rules, search and selection, and update-history performance. It also checks for Windows-compatible releases independently of the macOS release stream. macOS 1.10 protects history recovery from manager-environment changes and ambiguous package identities, refreshes manager capabilities between updates, and explains ignored, manual, and skipped-only scans. It also consolidates cache cleanup and adds a second Xcode CI lane with compiler warnings treated as errors.
+Windows 1.11 asks for administrator approval once per update run, overlaps updates to finish sooner, shows live progress, and adds Microsoft Store and Rustup sources. It also adds opt-in APT package management inside Ubuntu and Debian WSL2 distributions ([implementation notes](IMPLEMENTATION_1.10_WSL.md)). macOS 1.10 protects history recovery from manager-environment changes and ambiguous package identities, refreshes manager capabilities between updates, and explains ignored, manual, and skipped-only scans. It also consolidates cache cleanup and adds a second Xcode CI lane with compiler warnings treated as errors.
 
-See the [Windows v1.9.2 release notes and downloads](https://github.com/dklasens/PackMan/releases/tag/v1.9.2), [macOS v1.10 release notes and downloads](https://github.com/dklasens/PackMan/releases/tag/v1.10), or [changelog](CHANGELOG.md).
+See the [Windows v1.11 release notes and downloads](https://github.com/dklasens/PackMan/releases/tag/v1.11), [macOS v1.10 release notes and downloads](https://github.com/dklasens/PackMan/releases/tag/v1.10), or [changelog](CHANGELOG.md).
 
 ## What it does
 
@@ -38,6 +38,9 @@ See the [Mac v1.10 design and validation notes](MACOS_IMPLEMENTATION_1.10.md) fo
 - **pip** (Python packages)
 - **pipx** (isolated Python CLI tools)
 - **.NET Tools** (dotnet global tools, checked against nuget.org)
+- **Microsoft Store** (from 1.11, through the Store's preview command line)
+- **Rustup** (from 1.11, Rust toolchains and rustup itself)
+- **APT in WSL2** (from 1.11, Ubuntu and Debian, off until enabled in Sources)
 
 ## Download
 
@@ -69,13 +72,13 @@ In **v1.10**, History recovery checks the recorded manager path and runtime sear
 
 ### Windows
 
-Grab the latest `PackMan-Windows-x64.zip` (or the standalone `PackMan-Windows-x64.exe`) from the [Windows v1.9.2 release](https://github.com/dklasens/PackMan/releases/tag/v1.9.2). Extract the zip, then run `PackMan.exe`. Requires the .NET 10 Desktop Runtime; if it is missing, Windows offers to download it on first launch.
+Grab the latest `PackMan-Windows-x64.zip` (or the standalone `PackMan-Windows-x64.exe`) from the [Windows v1.11 release](https://github.com/dklasens/PackMan/releases/tag/v1.11). Extract the zip, then run `PackMan.exe`. Requires the .NET 10 Desktop Runtime; if it is missing, Windows offers to download it on first launch.
 
 > **Windows 1.9.2:** Search by package name, ID, source or status; choose visible or all updates. Search does not change the checked packages. Source configuration changes invalidate stale scan results, and new ignore rules distinguish WinGet repositories. See the [release notes](.github/release-notes/v1.9.2.md) for the full release.
 
 > PackMan checks GitHub once a day for a newer release and shows a banner when one is available. **Install and Restart** downloads the release zip, verifies it against the published SHA-256 checksum, then replaces the app and restarts it; administrator approval is only requested when PackMan lives in a protected folder such as Program Files. A version can be skipped from the banner, and **Help → Check for Updates** checks immediately.
 
-> Requires Windows 10/11 (x64). PackMan scans as the current user and requests administrator approval only when an update needs it: Chocolatey upgrades always run elevated, and updates that fail with an administrator-style error are retried once with elevation automatically (one UAC prompt per batch). You can also retry any update manually as administrator from the context menu. Updates you hide with **Ignore** can be managed in the Sources window.
+> Requires Windows 10/11 (x64). PackMan scans as the current user and requests administrator approval only when an update needs it: Chocolatey upgrades always run elevated, and updates that fail with an administrator-style error are retried once with elevation automatically (one UAC prompt per batch). From 1.11, PackMan works out which updates need approval first and asks once at the start of the run. You can also retry any update manually as administrator from the context menu. Updates you hide with **Ignore** can be managed in the Sources window.
 
 > **Windows 1.9:** Open **Activity → Package details** (or a row's context menu) for the full package identity, repository, executable path, warnings, verification evidence, and that package's command output. **Update / retry install** runs the installer; **Verify again** only checks the installed state. WinGet also offers an **Interactive installer** and publisher/release links when its metadata supplies them.
 >
@@ -102,7 +105,7 @@ xcodebuild test -project PackMan.xcodeproj -scheme PackMan -destination 'platfor
 
 `make-app.sh` builds a universal Release app, applies an ad-hoc signature, verifies the bundle, and writes `dist/PackMan.app`, `dist/PackMan-macOS.zip`, `dist/PackMan-macOS.dmg`, and a `.sha256` checksum for each archive. Override release metadata with `PACKMAN_VERSION=1.2.3` and `PACKMAN_BUILD_NUMBER=123`.
 
-Pushing a tag such as `v1.10` builds only platforms whose declared version matches that tag, runs their tests, and publishes their artifacts to a GitHub Release. Mac v1.10 therefore produces only the universal ZIP, DMG, and checksums; Windows stays at v1.9.1. macOS CI tests Xcode 16.4 and 26.6, with compiler warnings treated as errors. The **PackMan Release** workflow can also be run manually (`workflow_dispatch`) to rebuild one or both matching platforms and attach the artifacts to an existing tag without retagging. The workflow needs only the repository-provided `GITHUB_TOKEN`; it does not require signing certificates, Apple credentials, or repository secrets.
+Pushing a tag such as `v1.10` builds only platforms whose declared version matches that tag, runs their tests, and publishes their artifacts to a GitHub Release. Mac v1.10 therefore produced only the universal ZIP, DMG, and checksums, and Windows v1.11 only the Windows files. macOS CI tests Xcode 16.4 and 26.6, with compiler warnings treated as errors. The **PackMan Release** workflow can also be run manually (`workflow_dispatch`) to rebuild one or both matching platforms and attach the artifacts to an existing tag without retagging. The workflow needs only the repository-provided `GITHUB_TOKEN`; it does not require signing certificates, Apple credentials, or repository secrets.
 
 ### Windows
 
@@ -130,4 +133,4 @@ The published single-file exe lands in `windows/src/PackMan/bin/Publish/`. The W
 ## Tech
 
 - **macOS**: SwiftUI, Swift concurrency, SwiftPM. Scans run concurrently with per-source progress, cancellation, and partial-result handling; updates are verified afterwards. `brew outdated --json=v2`, npm/pip/pipx JSON output, and the PyPI/nuget.org JSON APIs keep parsing robust. The app self-updates from GitHub Releases: the latest release is checked daily, the zip is SHA-256-verified, and a helper script swaps `PackMan.app` after exit.
-- **Windows**: WPF on .NET 10, [WPF UI](https://wpfui.lepo.co/) (Fluent/Mica design), CommunityToolkit.Mvvm. Scans run concurrently with per-source health, cancellation, partial-result handling, and post-update verification. Updates that need administrator rights run through a single-session elevated helper with a verified client identity. The app self-updates from GitHub Releases: the latest release is checked daily, the download is SHA-256-verified, and a helper process swaps the executable after exit.
+- **Windows**: WPF on .NET 10, [WPF UI](https://wpfui.lepo.co/) (Fluent/Mica design), CommunityToolkit.Mvvm. Scans run concurrently with per-source health, cancellation, partial-result handling, and post-update verification. Updates that need administrator rights run through a single-session elevated helper with a verified client identity, which accepts only PackMan's own package-manager commands. The app self-updates from GitHub Releases: the latest release is checked daily, the download is SHA-256-verified, and a helper process swaps the executable after exit.

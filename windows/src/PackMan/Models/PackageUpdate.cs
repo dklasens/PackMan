@@ -10,18 +10,22 @@ public partial class PackageUpdate : ObservableObject
     public required SourceId SourceId { get; init; }
     public required string PackageId { get; init; }
     public string? Repository { get; init; }
+    public string? Architecture { get; init; }
     public bool HasExactIdentity { get; init; } = true;
     public bool RequiresUnknownVersionConsent { get; init; }
     public bool AllowUnknownVersion { get; init; }
     public string? ScanWarning { get; init; }
-    public string Id => $"{SourceId}:{Repository}:{PackageId}";
+    public SourceInstanceKey InstanceKey => SourceRef.InstanceKey;
+    public string Id => $"{InstanceKey.StorageKey}:{Uri.EscapeDataString(Repository ?? "")}:{Uri.EscapeDataString(PackageId)}";
+    public bool SupportsWindowsElevation => SourceRef.SupportsWindowsElevation;
     public string ToolPath => ToolContext.ExecutablePath;
-    public string RepositoryText => Repository ?? Source;
+    public string RepositoryText => InstanceKey.IsWsl ? $"{Source} · {Architecture ?? "APT"}" : Repository ?? Source;
     public bool SupportsInteractive => SourceId == SourceId.Winget;
     public bool SupportsMetadata => SourceId is SourceId.Winget or SourceId.Npm;
     public string? PackageUrl => SourceId switch
     {
         SourceId.Winget when Repository == "msstore" => $"https://apps.microsoft.com/detail/{Uri.EscapeDataString(PackageId)}",
+        SourceId.Store when !PackageId.Contains('_') => $"https://apps.microsoft.com/detail/{Uri.EscapeDataString(PackageId)}",
         SourceId.Npm => $"https://www.npmjs.com/package/{Uri.EscapeDataString(PackageId)}",
         SourceId.Pip => $"https://pypi.org/project/{Uri.EscapeDataString(PackageId)}/",
         SourceId.Pipx => $"https://pypi.org/project/{Uri.EscapeDataString(Name)}/",
@@ -60,7 +64,7 @@ public partial class PackageUpdate : ObservableObject
     };
 
     public UpdateRequest ToRequest(bool elevated = false, bool interactive = false) =>
-        new(PackageId, Name, AvailableVersion, elevated, Repository, AllowUnknownVersion, interactive);
+        new(PackageId, Name, AvailableVersion, elevated && SupportsWindowsElevation, Repository, AllowUnknownVersion, interactive, Architecture);
 
     partial void OnStatusChanged(UpdateStatus value)
     {

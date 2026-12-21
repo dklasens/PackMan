@@ -18,6 +18,11 @@ public sealed class SourceInstaller(IToolResolver resolver, IProcessRunner runne
     IEnumerable<IPackageSource> sources) : ISourceInstaller
 {
     private static readonly TimeSpan StepTimeout = TimeSpan.FromMinutes(10);
+    // The elevated helper accepts exactly this script.
+    internal static readonly IReadOnlyList<string> ChocolateyInstallArguments =
+        ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+            "[System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072; " +
+            "iex ((New-Object System.Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))"];
 
     public bool HasPlan(SourceId id) => id is SourceId.Winget or SourceId.Chocolatey or SourceId.Scoop
         or SourceId.Npm or SourceId.Pip or SourceId.Pipx or SourceId.Dotnet;
@@ -30,10 +35,7 @@ public sealed class SourceInstaller(IToolResolver resolver, IProcessRunner runne
                 return new("Chocolatey",
                     "Downloads the official Chocolatey install script from community.chocolatey.org and runs it.",
                     RequiresElevation: true,
-                    [PowerShell(
-                        "[System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072; " +
-                        "iex ((New-Object System.Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))",
-                        elevated: true)]);
+                    [new ProcessInvocation("powershell.exe", ChocolateyInstallArguments, null, StepTimeout, Elevated: true)]);
 
             case SourceId.Scoop:
                 // Scoop explicitly refuses an administrator install, so this stays non-elevated.

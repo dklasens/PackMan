@@ -19,6 +19,11 @@ public partial class SourceOptionViewModel : ObservableObject
     public IPackageSource Source { get; }
     public SourceDescriptor Descriptor => Source.Descriptor;
     public SourceId Id => Source.Id;
+    public SourceInstanceKey Key => Source.InstanceKey;
+    public bool IsWsl => Key.IsWsl;
+    public bool CanChooseExecutable => !IsWsl;
+    public bool CanRefreshWsl => IsEnabled && Source is WslAptSource { IsRegistered: true };
+    public string EnvironmentText => Source is WslAptSource wsl ? wsl.EnvironmentText : "";
     public string Name => Source.Name;
     public SourceState State { get; } = new();
     private readonly bool _installOffered;
@@ -27,7 +32,10 @@ public partial class SourceOptionViewModel : ObservableObject
     [ObservableProperty] private SourceIssue? _probeIssue;
     [ObservableProperty] private string? _executableOverride;
 
-    public bool HasIssue => IsEnabled && State.HasIssue;
+    /// <summary>An optional tool that is simply not on this computer; nothing needs fixing.</summary>
+    public bool IsNotInstalled => Descriptor.Optional && !HasOverride && State.Status == SourceScanStatus.Unavailable
+        && ProbeIssue?.Kind == SourceIssueKind.Unavailable;
+    public bool HasIssue => IsEnabled && State.HasIssue && !IsNotInstalled;
     public bool CanInstall => _installOffered && IsEnabled && State.Status == SourceScanStatus.Unavailable
         && (ProbeIssue ?? State.Issues.FirstOrDefault())?.CanInstall == true;
     public string? ExecutablePath => ToolContext?.ExecutablePath ?? ExecutableOverride;
@@ -46,6 +54,7 @@ public partial class SourceOptionViewModel : ObservableObject
         },
         SourceScanStatus.Succeeded => $"Available • {State.UpdateCount} update{(State.UpdateCount == 1 ? "" : "s")}",
         SourceScanStatus.Partial => $"Partial • {State.UpdateCount} update{(State.UpdateCount == 1 ? "" : "s")}",
+        SourceScanStatus.Unavailable when IsNotInstalled => "Not installed",
         SourceScanStatus.Unavailable => ProbeIssue?.Kind switch
         {
             SourceIssueKind.Configuration => "Configuration needs attention",
@@ -69,6 +78,8 @@ public partial class SourceOptionViewModel : ObservableObject
     {
         OnPropertyChanged(nameof(HasIssue));
         OnPropertyChanged(nameof(CanInstall));
+        OnPropertyChanged(nameof(CanRefreshWsl));
+        OnPropertyChanged(nameof(EnvironmentText));
         OnPropertyChanged(nameof(ExecutablePath));
         OnPropertyChanged(nameof(VersionAndOrigin));
         OnPropertyChanged(nameof(StatusText));

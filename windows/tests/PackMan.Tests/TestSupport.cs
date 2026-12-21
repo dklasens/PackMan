@@ -57,6 +57,7 @@ internal sealed class StubHttpHandler(Func<Uri, HttpResponseMessage> responder) 
 internal sealed class MemorySettings : ISettingsService
 {
     private readonly HashSet<SourceId> _disabled = [];
+    private readonly HashSet<string> _enabledWsl = new(StringComparer.Ordinal);
     private readonly Dictionary<ToolId, string> _overrides = [];
     private readonly Dictionary<SourceId, ToolContext> _contexts = [];
     private readonly HashSet<string> _ignored = new(StringComparer.OrdinalIgnoreCase);
@@ -64,6 +65,12 @@ internal sealed class MemorySettings : ISettingsService
     public bool IncludeUnknownVersions { get; set; }
     public bool IsSourceEnabled(SourceId id) => !_disabled.Contains(id);
     public void SetSourceEnabled(SourceId id, bool enabled) { if (enabled) _disabled.Remove(id); else _disabled.Add(id); }
+    public IReadOnlyList<string> GetEnabledWslDistributions() => _enabledWsl.ToArray();
+    public void SetSourceEnabled(SourceInstanceKey key, bool enabled)
+    {
+        if (!key.IsWsl) { SetSourceEnabled(key.Manager, enabled); return; }
+        if (enabled) _enabledWsl.Add(key.Distribution!); else _enabledWsl.Remove(key.Distribution!);
+    }
     public string? GetExecutableOverride(ToolId id) => _overrides.GetValueOrDefault(id);
     public void SetExecutableOverride(ToolId id, string? path)
     {
@@ -134,8 +141,20 @@ internal sealed class StubSource(
     Func<Task<SourceProbe>>? probe = null,
     Func<ToolContext, Task<string>>? clearCache = null) : IPackageSource
 {
-    public SourceDescriptor Descriptor { get; } = new(id, id.ToString(), ToolId.Npm, "stub", []);
+    public bool Optional { get; init; }
+    public SourceDescriptor Descriptor => new(id, id.ToString(), ToolId.Npm, "stub", [], Optional: Optional);
     public bool SupportsCacheClear => clearCache is not null;
+    public int MaxParallelUpdates { get; init; } = 1;
+    public Func<UpdateRequest, bool> NeedsElevation { get; init; } = _ => false;
+    public Func<UpdateRequest, int> Order { get; init; } = _ => 0;
+    public Func<UpdateRequest, bool> Alone { get; init; } = _ => false;
+    public bool WindowsInstaller { get; init; }
+    public bool UsesWindowsInstaller(IReadOnlyList<UpdateRequest> requests) => WindowsInstaller;
+    public int UpdateOrder(UpdateRequest request) => Order(request);
+    public bool RunsAlone(UpdateRequest request) => Alone(request);
+    public Task<IReadOnlySet<string>> PlanElevationAsync(IReadOnlyList<UpdateRequest> requests, ToolContext context,
+        CancellationToken cancellationToken = default) =>
+        Task.FromResult<IReadOnlySet<string>>(requests.Where(NeedsElevation).Select(r => r.Identity).ToHashSet());
     public Task<SourceProbe> ProbeAsync(CancellationToken cancellationToken = default) => probe?.Invoke()
         ?? Task.FromResult(SourceProbe.Available(new ToolContext("stub", "1", ToolResolutionOrigin.Custom, [])));
     public Task<SourceScanReport> ScanAsync(ToolContext context, IProgress<SourcePhase>? progress = null,

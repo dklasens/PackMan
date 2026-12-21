@@ -8,10 +8,22 @@ public interface ISettingsService
     bool IncludeUnknownVersions { get; set; }
     bool IsSourceEnabled(SourceId id);
     void SetSourceEnabled(SourceId id, bool enabled);
+    IReadOnlyList<string> GetEnabledWslDistributions() => [];
+    bool IsSourceEnabled(SourceInstanceKey key) => key.IsWsl
+        ? GetEnabledWslDistributions().Contains(key.Distribution!, StringComparer.Ordinal) : IsSourceEnabled(key.Manager);
+    void SetSourceEnabled(SourceInstanceKey key, bool enabled)
+    {
+        if (!key.IsWsl) SetSourceEnabled(key.Manager, enabled);
+    }
     string? GetExecutableOverride(ToolId id);
     void SetExecutableOverride(ToolId id, string? path);
     ToolContext? GetCachedContext(SourceId id);
     void SetCachedContext(SourceId id, ToolContext? context);
+    ToolContext? GetCachedContext(SourceInstanceKey key) => key.IsWsl ? null : GetCachedContext(key.Manager);
+    void SetCachedContext(SourceInstanceKey key, ToolContext? context)
+    {
+        if (!key.IsWsl) SetCachedContext(key.Manager, context);
+    }
     IReadOnlySet<string> GetIgnoredUpdates();
     void SetUpdateIgnored(string key, bool ignored);
     DateTimeOffset? GetLastAppUpdateCheck();
@@ -55,6 +67,26 @@ public sealed class SettingsService : ISettingsService
             _data.DisabledSources.RemoveAll(x => x.Equals(id.ToString(), StringComparison.OrdinalIgnoreCase));
             if (!enabled) _data.DisabledSources.Add(id.ToString());
             _data.DisabledSources.Sort(StringComparer.OrdinalIgnoreCase);
+            SaveLocked();
+        }
+    }
+
+    public IReadOnlyList<string> GetEnabledWslDistributions()
+    {
+        lock (_sync) return _data.EnabledWslDistributions.ToArray();
+    }
+
+    public bool IsSourceEnabled(SourceInstanceKey key) => key.IsWsl
+        ? GetEnabledWslDistributions().Contains(key.Distribution!, StringComparer.Ordinal)
+        : IsSourceEnabled(key.Manager);
+
+    public void SetSourceEnabled(SourceInstanceKey key, bool enabled)
+    {
+        if (!key.IsWsl) { SetSourceEnabled(key.Manager, enabled); return; }
+        lock (_sync)
+        {
+            _data.EnabledWslDistributions.RemoveAll(name => name == key.Distribution);
+            if (enabled) _data.EnabledWslDistributions.Add(key.Distribution!);
             SaveLocked();
         }
     }
@@ -213,7 +245,8 @@ public sealed class SettingsService : ISettingsService
 
     private void Normalize()
     {
-        _data.Version = 6;
+        _data.Version = 7;
+        _data.EnabledWslDistributions ??= [];
         _data.DisabledSources ??= [];
         _data.ExecutableOverrides ??= new(StringComparer.OrdinalIgnoreCase);
         _data.CachedTools ??= new(StringComparer.OrdinalIgnoreCase);
@@ -225,7 +258,7 @@ public sealed class SettingsService : ISettingsService
         var directory = Path.GetDirectoryName(_settingsPath)!;
         Directory.CreateDirectory(directory);
         var temporary = _settingsPath + ".tmp";
-        _data.Version = 6;
+        _data.Version = 7;
         File.WriteAllText(temporary, JsonSerializer.Serialize(_data, JsonOptions));
         File.Move(temporary, _settingsPath, true);
         LoadIssue = null;
@@ -255,7 +288,8 @@ public sealed class SettingsService : ISettingsService
     private sealed class SettingsData
     {
         public bool IncludeUnknownVersions { get; set; }
-        public int Version { get; set; } = 6;
+        public int Version { get; set; } = 7;
+        public List<string> EnabledWslDistributions { get; set; } = [];
         public List<string> DisabledSources { get; set; } = [];
         public Dictionary<string, string> ExecutableOverrides { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, CachedToolData> CachedTools { get; set; } = new(StringComparer.OrdinalIgnoreCase);

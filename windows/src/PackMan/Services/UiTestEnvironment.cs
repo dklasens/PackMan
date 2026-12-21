@@ -38,10 +38,17 @@ internal static class UiTestEnvironment
 
 internal sealed class UiTestSettings : ISettingsService
 {
+    private readonly HashSet<string> _wslEnabled = new(StringComparer.Ordinal);
     public string? LoadIssue => null;
     public bool IncludeUnknownVersions { get; set; }
     public bool IsSourceEnabled(SourceId id) => true;
     public void SetSourceEnabled(SourceId id, bool enabled) { }
+    public IReadOnlyList<string> GetEnabledWslDistributions() => _wslEnabled.ToArray();
+    public void SetSourceEnabled(SourceInstanceKey key, bool enabled)
+    {
+        if (!key.IsWsl) return;
+        if (enabled) _wslEnabled.Add(key.Distribution!); else _wslEnabled.Remove(key.Distribution!);
+    }
     public string? GetExecutableOverride(ToolId id) => null;
     public void SetExecutableOverride(ToolId id, string? path) { }
     public ToolContext? GetCachedContext(SourceId id) => null;
@@ -54,6 +61,48 @@ internal sealed class UiTestSettings : ISettingsService
     public void SetSkippedAppUpdateVersion(string? version) { }
     public AppUpdateInfo? GetAvailableAppUpdate() => null;
     public void SetAvailableAppUpdate(AppUpdateInfo? update) { }
+}
+
+// This fixture is selected only by the existing explicit UI-test scenario.
+// It never launches WSL or an actual terminal.
+internal sealed class UiTestWslDiscovery : IWslDiscoveryService, IProcessRunner, IWslTerminalRunner
+{
+    private readonly HashSet<string> _updated = new(StringComparer.Ordinal);
+    public Task<WslDiscoveryReport> DiscoverAsync(CancellationToken cancellationToken = default) =>
+        Task.FromResult(new WslDiscoveryReport([new("Ubuntu Synthetic", "Stopped", 2), new("Debian Synthetic", "Stopped", 2)],
+            "Found 2 WSL2 distribution(s) to opt into."));
+
+    public WslAptSource CreateSource(WslDistribution distribution, SourceIssue? issue = null) =>
+        new(distribution, "C:\\ui-test\\wsl.exe", this, this, issue);
+    public bool IsActive(string distribution) => false;
+    public Task<int> RunAsync(string launcher, string distribution, IReadOnlyList<string> linuxArguments, CancellationToken cancellationToken)
+    {
+        if (linuxArguments.Contains("install")) _updated.Add(distribution);
+        return Task.FromResult(0);
+    }
+
+    public Task<ProcessResult> RunAsync(ProcessInvocation invocation, IProgress<ProcessOutputEvent>? output = null,
+        CancellationToken cancellationToken = default)
+    {
+        var args = invocation.Arguments;
+        if (args[0] == "--list")
+            return Task.FromResult(new ProcessResult(0, "NAME               STATE     VERSION\nUbuntu Synthetic   Stopped   2\nDebian Synthetic   Stopped   2\n", ""));
+        var distro = args[1];
+        string command = args[5];
+        var text = command switch
+        {
+            "/bin/cat" when args[6] == "/etc/os-release" => "ID=" + (distro.StartsWith("Ubuntu", StringComparison.Ordinal) ? "ubuntu" : "debian"),
+            "/bin/cat" => new string('1', 32),
+            "/usr/bin/id" => "1000",
+            "/usr/bin/apt-get" when args.Contains("--version") => "apt 2.7.14 (amd64)",
+            "/usr/bin/dpkg-query" => $"curl\tamd64\tinstalled\tinstall\tok\t{(_updated.Contains(distro) ? "2.0" : "1.0")}",
+            "/usr/bin/apt-get" when _updated.Contains(distro) => "0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.",
+            "/usr/bin/apt-get" => "1 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\nInst curl [1.0] (2.0 fixture [amd64])",
+            "/usr/bin/dpkg" => "",
+            _ => throw new InvalidOperationException("Unexpected UI test fixture invocation."),
+        };
+        return Task.FromResult(new ProcessResult(command == "/usr/bin/dpkg" && args[7] == "1.0" ? 1 : 0, text, ""));
+    }
 }
 
 internal sealed class UiTestPackageSource(string scenario) : IPackageSource
@@ -89,7 +138,7 @@ internal sealed class UiTestPackageSource(string scenario) : IPackageSource
         IProgress<ProcessOutputEvent>? output = null, CancellationToken cancellationToken = default)
     {
         output?.Report(new(ProcessOutputStream.StandardOutput, $"Updating {request.Name}"));
-        await Task.Delay(80, cancellationToken);
+        await Task.Delay(scenario == "slowUpdate" ? 2500 : 80, cancellationToken);
         if (scenario == "failedUpdate" && request.PackageId == "beta")
             throw new SourceException(SourceIssueKind.Command, "Synthetic update failure.");
         return new();

@@ -19,8 +19,10 @@ public partial class MainViewModel : ObservableObject
     private readonly IUpdateHistoryStore _history;
     private readonly ICacheInspector? _cacheInspector;
     private readonly IPackageMetadataService? _metadata;
-    private readonly Dictionary<SourceId, int> _detectedBySource = [];
-    private readonly Dictionary<SourceId, int> _ignoredBySource = [];
+    private readonly IWslDiscoveryService? _wslDiscovery;
+    private readonly IElevationBroker? _elevation;
+    private readonly Dictionary<SourceInstanceKey, int> _detectedBySource = [];
+    private readonly Dictionary<SourceInstanceKey, int> _ignoredBySource = [];
     private CancellationTokenSource? _operationCts;
     private Task? _activeTask;
     private long _nextLogId;
@@ -32,7 +34,8 @@ public partial class MainViewModel : ObservableObject
 
     public MainViewModel(IEnumerable<IPackageSource> sources, ISettingsService settings,
         ISourceInstaller installer, IAppUpdateService? updater = null, IUpdateHistoryStore? history = null,
-        ICacheInspector? cacheInspector = null, IPackageMetadataService? metadata = null)
+        ICacheInspector? cacheInspector = null, IPackageMetadataService? metadata = null,
+        IWslDiscoveryService? wslDiscovery = null, IElevationBroker? elevation = null)
     {
         _sources = sources.ToList();
         _settings = settings;
@@ -41,11 +44,13 @@ public partial class MainViewModel : ObservableObject
         _history = history ?? new UpdateHistoryStore(null);
         _cacheInspector = cacheInspector;
         _metadata = metadata;
+        _wslDiscovery = wslDiscovery;
+        _elevation = elevation;
         CacheOptions = new(_sources.Where(s => s.SupportsCacheClear).Select(s => new CacheOptionViewModel(s)));
         _includeUnknownVersions = settings.IncludeUnknownVersions;
         foreach (var entry in _history.Read()) HistoryEntries.Add(entry);
         SourceOptions = new(_sources.Select(source => new SourceOptionViewModel(
-            source, settings.IsSourceEnabled(source.Id), settings.GetExecutableOverride(source.Descriptor.ToolId),
+            source, settings.IsSourceEnabled(source.InstanceKey), settings.GetExecutableOverride(source.Descriptor.ToolId),
             installer.HasPlan(source.Id))));
         foreach (var option in SourceOptions) option.PropertyChanged += OnSourceOptionChanged;
         PackagesView = CollectionViewSource.GetDefaultView(Packages);
@@ -98,8 +103,8 @@ public partial class MainViewModel : ObservableObject
     public bool HasPackages => Packages.Count > 0;
     public bool HasSourceIssues => SourceOptions.Any(o => o.HasIssue);
     public int SourceIssueCount => SourceOptions.Count(o => o.HasIssue);
-    public bool ShowIssueBanner => ScanSummary is ScanSummaryKind.CompletedWithIssues
-        or ScanSummaryKind.AllUnavailable or ScanSummaryKind.Cancelled or ScanSummaryKind.NeedsScan;
+    public bool ShowIssueBanner => !IsUpdating && ScanSummary is (ScanSummaryKind.CompletedWithIssues
+        or ScanSummaryKind.AllUnavailable or ScanSummaryKind.Cancelled or ScanSummaryKind.NeedsScan);
     public bool ShowSourceProgress => Operation is AppOperationKind.Scanning or AppOperationKind.Cancelling
         && SourceOptions.Any(o => o.State.Status is SourceScanStatus.Probing or SourceScanStatus.Scanning or SourceScanStatus.Waiting);
     public bool HasCacheCleanupStatus => !string.IsNullOrWhiteSpace(CacheCleanupStatus);
@@ -118,9 +123,13 @@ public partial class MainViewModel : ObservableObject
         + $" • {IgnoredCount} ignored"
         + (LastScanCompletedAt is { } scannedAt ? $" • Last scan {scannedAt:HH:mm}" : string.Empty);
     public string StatusText => Operation == AppOperationKind.InspectingPackage ? "Loading package details…"
+        : Operation == AppOperationKind.DiscoveringWsl ? "Discovering WSL2 distributions…"
+        : Operation == AppOperationKind.RefreshingWsl ? "Refreshing APT indexes in the Linux terminal…"
         : Operation == AppOperationKind.InspectingCache ? "Inspecting package caches…"
         : Operation == AppOperationKind.CleaningCache
         ? CacheCleanupStatus ?? "Clearing package caches…"
+        : Operation == AppOperationKind.Updating ? UpdateProgressText
+        : Operation == AppOperationKind.Cancelling ? "Cancelling… waiting for active commands to stop."
         : Operation == AppOperationKind.UpdatingApp
         ? $"Installing PackMan {AvailableUpdate?.Version}…"
         : ScanSummary switch
@@ -181,14 +190,22 @@ public partial class MainViewModel : ObservableObject
             }
             return;
         }
-        StartOperation(ct => RunScanAsync(SourceOptions.Where(o => o.IsEnabled).Select(o => o.Id).ToHashSet(), true, ct));
+        StartOperation(async ct =>
+        {
+            if (_wslDiscovery is not null && _settings.GetEnabledWslDistributions().Count > 0)
+            {
+                Operation = AppOperationKind.DiscoveringWsl;
+                await DiscoverWslCoreAsync(ct);
+            }
+            await RunScanAsync(SourceOptions.Where(o => o.IsEnabled).Select(o => o.Key).ToHashSet(), true, ct);
+        });
     }
 
     [RelayCommand]
     private void RetryIssues()
     {
         if (IsBusy) return;
-        var ids = SourceOptions.Where(o => o.IsEnabled && (o.HasIssue || o.State.Status == SourceScanStatus.NotScanned)).Select(o => o.Id).ToHashSet();
+        var ids = SourceOptions.Where(o => o.IsEnabled && (o.HasIssue || o.State.Status == SourceScanStatus.NotScanned)).Select(o => o.Key).ToHashSet();
         if (ids.Count > 0) StartOperation(ct => RunScanAsync(ids, false, ct));
     }
 
@@ -204,7 +221,7 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand]
     private void RetryElevated(PackageUpdate? package)
     {
-        if (!IsBusy && package?.IsActionable == true) StartUpdates([(package, true)]);
+        if (!IsBusy && package?.IsActionable == true && package.SupportsWindowsElevation) StartUpdates([(package, true)]);
     }
 
     [RelayCommand] private void SelectAll() => SetSelection(Packages, true);
@@ -263,9 +280,9 @@ public partial class MainViewModel : ObservableObject
         {
             _settings.SetUpdateIgnored(key, false);
             IgnoredUpdates.Remove(key);
-            if (IgnoreRuleKey.TryGetSource(key, out var source))
+            if (IgnoreRuleKey.TryGetInstance(key, out var source))
             {
-                var option = SourceOptions.FirstOrDefault(o => o.Id == source);
+                var option = SourceOptions.FirstOrDefault(o => o.Key == source);
                 if (option?.IsEnabled == true) InvalidateSource(option);
             }
             DeriveScanSummary(log: false);
@@ -277,7 +294,12 @@ public partial class MainViewModel : ObservableObject
     private void Ignore(PackageUpdate? package, bool versioned)
     {
         if (package is null || IsBusy || !IsCurrentPackage(package)) return;
-        var key = IgnoreRuleKey.Create(package.SourceId, package.Repository, package.PackageId,
+        if (versioned && package.SourceId == SourceId.Store)
+        {
+            AppendLog("Microsoft Store does not say which version it offers. Use Ignore Package to hide this app.", LogLevel.Warning, package.Name);
+            return;
+        }
+        var key = IgnoreRuleKey.Create(package.InstanceKey, package.Repository, package.PackageId,
             versioned ? package.AvailableVersion : null);
         try
         {
@@ -287,7 +309,7 @@ public partial class MainViewModel : ObservableObject
             Packages.Remove(package);
             if (ReferenceEquals(SelectedPackage, package)) SelectedPackage = null;
             PackagesView.Refresh();
-            _ignoredBySource[package.SourceId] = _ignoredBySource.GetValueOrDefault(package.SourceId) + 1;
+            _ignoredBySource[package.InstanceKey] = _ignoredBySource.GetValueOrDefault(package.InstanceKey) + 1;
             DeriveScanSummary();
             OnPropertyChanged(nameof(HasIgnoredUpdates));
             AppendLog($"Ignored {package.Name}{(versioned ? $" {package.AvailableVersion}" : "")}; it will stay hidden.");
@@ -313,7 +335,7 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand]
     private void ChooseExecutable(SourceOptionViewModel? option)
     {
-        if (option is null || IsBusy) return;
+        if (option is null || IsBusy || !option.CanChooseExecutable) return;
         var picker = new OpenFileDialog { Title = $"Choose {option.Descriptor.ExecutableName}", CheckFileExists = true };
         if (picker.ShowDialog() == true) SetExecutableOverride(option, picker.FileName);
     }
@@ -321,7 +343,7 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand]
     private void UseAutomatic(SourceOptionViewModel? option)
     {
-        if (option is not null && !IsBusy) SetExecutableOverride(option, null);
+        if (option is not null && !IsBusy && option.CanChooseExecutable) SetExecutableOverride(option, null);
     }
 
     private void SetExecutableOverride(SourceOptionViewModel option, string? path)
@@ -331,7 +353,7 @@ public partial class MainViewModel : ObservableObject
             _settings.SetExecutableOverride(option.Descriptor.ToolId, path);
             foreach (var related in SourceOptions.Where(o => o.Descriptor.ToolId == option.Descriptor.ToolId))
             {
-                TrySetCachedContext(related.Id, null);
+                TrySetCachedContext(related.Key, null);
                 related.ExecutableOverride = path;
                 related.ToolContext = null;
                 related.ProbeIssue = null;
@@ -356,7 +378,7 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task InstallSource(SourceOptionViewModel? option)
     {
-        if (option is null || IsBusy || !option.IsEnabled || option.State.Status != SourceScanStatus.Unavailable) return;
+        if (option is null || IsBusy || option.IsWsl || !option.IsEnabled || option.State.Status != SourceScanStatus.Unavailable) return;
         if ((option.ProbeIssue ?? option.State.Issues.FirstOrDefault()) is { CanInstall: false }) return;
         SourceInstallPlan? plan;
         try { plan = await _installer.BuildPlanAsync(option.Id); }
@@ -401,7 +423,7 @@ public partial class MainViewModel : ObservableObject
             {
                 option.ToolContext = existing.Context;
                 option.ProbeIssue = null;
-                TrySetCachedContext(option.Id, existing.Context);
+                TrySetCachedContext(option.Key, existing.Context);
                 AppendLog($"{option.Name} is already installed; nothing to do.", LogLevel.Info, option.Name);
             }
             else if (existing.Issue?.CanInstall != true)
@@ -422,7 +444,7 @@ public partial class MainViewModel : ObservableObject
                 await _installer.InstallAsync(plan, progress, cancellationToken);
                 progress.Flush();
                 AppendLog($"{plan.Title} installer finished; verifying the installation…", LogLevel.Success, option.Name);
-                TrySetCachedContext(option.Id, null);
+                TrySetCachedContext(option.Key, null);
                 option.ToolContext = null;
                 var verify = await option.Source.ProbeAsync(cancellationToken);
                 if (!verify.IsAvailable)
@@ -439,7 +461,7 @@ public partial class MainViewModel : ObservableObject
                 }
                 option.ToolContext = verify.Context;
                 option.ProbeIssue = null;
-                TrySetCachedContext(option.Id, verify.Context);
+                TrySetCachedContext(option.Key, verify.Context);
                 AppendLog($"{option.Name} is installed ({verify.Context!.Version}).", LogLevel.Success, option.Name);
             }
         }
@@ -519,18 +541,18 @@ public partial class MainViewModel : ObservableObject
             if (cancellationToken.IsCancellationRequested)
             {
                 foreach (var remaining in sources.Skip(OperationCompleted))
-                    CacheOptions.First(i => i.Id == remaining.Id).ResultText = "Not started (cancelled).";
+                    CacheOptions.First(i => i.Key == remaining.InstanceKey).ResultText = "Not started (cancelled).";
                 CacheCleanupStatus = $"Cache cleanup cancelled after {cleared} source(s).";
                 return;
             }
-            var cacheItem = CacheOptions.First(i => i.Id == source.Id);
+            var cacheItem = CacheOptions.First(i => i.Key == source.InstanceKey);
             cacheItem.ResultText = "Clearing…";
             CurrentItem = source.Name;
             CacheCleanupStatus = $"Clearing {source.Name} ({OperationCompleted + 1}/{OperationTotal})…";
             try
             {
-                var option = SourceOptions.First(o => o.Id == source.Id);
-                var context = option.ToolContext ?? _settings.GetCachedContext(source.Id);
+                var option = SourceOptions.First(o => o.Key == source.InstanceKey);
+                var context = option.ToolContext ?? _settings.GetCachedContext(source.InstanceKey);
                 if (context is null)
                 {
                     var probe = await source.ProbeAsync(cancellationToken);
@@ -545,7 +567,7 @@ public partial class MainViewModel : ObservableObject
                     context = probe.Context!;
                     option.ToolContext = context;
                     option.ProbeIssue = null;
-                    TrySetCachedContext(option.Id, context);
+                    TrySetCachedContext(option.Key, context);
                     option.Refresh();
                 }
 
@@ -571,7 +593,7 @@ public partial class MainViewModel : ObservableObject
             {
                 cacheItem.ResultText = "Cleanup cancelled; some files may already have been removed.";
                 foreach (var remaining in sources.Skip(OperationCompleted + 1))
-                    CacheOptions.First(i => i.Id == remaining.Id).ResultText = "Not started (cancelled).";
+                    CacheOptions.First(i => i.Key == remaining.InstanceKey).ResultText = "Not started (cancelled).";
                 CacheCleanupStatus = $"Cache cleanup cancelled after {cleared} source{(cleared == 1 ? "" : "s")}.";
                 AppendLog(CacheCleanupStatus, LogLevel.Warning);
                 return;
@@ -720,11 +742,13 @@ public partial class MainViewModel : ObservableObject
 
     private async Task RunOwnedAsync(Func<CancellationToken, Task> work, CancellationToken cancellationToken)
     {
+        _elevation?.BeginRun();
         try { await work(cancellationToken); }
         catch (OperationCanceledException) { AppendLog("Operation cancelled.", LogLevel.Warning); }
         catch (Exception ex) when (ex is not OperationCanceledException) { AppendLog(ex.Message, LogLevel.Error); }
         finally
         {
+            _elevation?.EndRun();
             CurrentItem = null;
             _operationCts?.Dispose();
             _operationCts = null;
@@ -734,9 +758,9 @@ public partial class MainViewModel : ObservableObject
         }
     }
 
-    private async Task RunScanAsync(HashSet<SourceId> ids, bool fresh, CancellationToken cancellationToken)
+    private async Task RunScanAsync(HashSet<SourceInstanceKey> ids, bool fresh, CancellationToken cancellationToken)
     {
-        var options = SourceOptions.Where(o => ids.Contains(o.Id) && o.IsEnabled).ToList();
+        var options = SourceOptions.Where(o => ids.Contains(o.Key) && o.IsEnabled).ToList();
         if (options.Count == 0) { ScanSummary = ScanSummaryKind.NoSources; RefreshComputed(); return; }
         Operation = AppOperationKind.Scanning;
         ScanSummary = ScanSummaryKind.Running;
@@ -760,7 +784,7 @@ public partial class MainViewModel : ObservableObject
         }
         else
         {
-            foreach (var option in options) { RemovePackages(option.Id); option.State.Set(SourceScanStatus.Waiting); option.Refresh(); }
+            foreach (var option in options) { RemovePackages(option.Key); option.State.Set(SourceScanStatus.Waiting); option.Refresh(); }
         }
         AppendLog(fresh ? $"Scan started ({string.Join(", ", options.Select(o => o.Name))})."
             : $"Retrying sources with issues ({string.Join(", ", options.Select(o => o.Name))}).");
@@ -778,6 +802,7 @@ public partial class MainViewModel : ObservableObject
             if (Operation != AppOperationKind.Cancelling) Operation = AppOperationKind.Scanning;
             RefreshComputed();
         }
+        DeselectStoreDuplicates();
         if (cancelled || cancellationToken.IsCancellationRequested)
         {
             ScanSummary = ScanSummaryKind.Cancelled;
@@ -795,7 +820,7 @@ public partial class MainViewModel : ObservableObject
             if (option.State.Status is SourceScanStatus.Probing or SourceScanStatus.Scanning)
             { option.State.Set(SourceScanStatus.Scanning, phase); option.Refresh(); }
         });
-        var cached = _settings.GetCachedContext(option.Id);
+        var cached = _settings.GetCachedContext(option.Key);
         if (cached is not null)
         {
             option.ToolContext = cached;
@@ -808,7 +833,7 @@ public partial class MainViewModel : ObservableObject
             catch (OperationCanceledException) { return new(option, OutcomeKind.Cancelled); }
             catch (Exception ex) when (ex is SourceException { Kind: SourceIssueKind.Configuration or SourceIssueKind.ToolStart })
             {
-                TrySetCachedContext(option.Id, null);
+                TrySetCachedContext(option.Key, null);
                 option.ToolContext = null;
             }
             catch (Exception ex)
@@ -825,7 +850,7 @@ public partial class MainViewModel : ObservableObject
             option.ProbeIssue = null;
             option.State.Set(SourceScanStatus.Scanning, SourcePhase.Scanning); option.Refresh();
             var report = await option.Source.ScanAsync(probe.Context!, progress, cancellationToken);
-            TrySetCachedContext(option.Id, probe.Context);
+            TrySetCachedContext(option.Key, probe.Context);
             return new(option, OutcomeKind.Report, report);
         }
         catch (OperationCanceledException) { return new(option, OutcomeKind.Cancelled); }
@@ -836,7 +861,7 @@ public partial class MainViewModel : ObservableObject
         }
     }
 
-    private void TrySetCachedContext(SourceId id, ToolContext? context)
+    private void TrySetCachedContext(SourceInstanceKey id, ToolContext? context)
     {
         try { _settings.SetCachedContext(id, context); }
         catch (Exception ex) { AppendLog($"Could not save tool cache: {ex.Message}", LogLevel.Warning); }
@@ -861,7 +886,8 @@ public partial class MainViewModel : ObservableObject
             case OutcomeKind.Unavailable:
                 option.ProbeIssue = outcome.Issue;
                 option.State.Set(SourceScanStatus.Unavailable, issues: outcome.Issue is null ? [] : [outcome.Issue]);
-                AppendLog($"{option.Name}: unavailable — {outcome.Issue?.Message}", LogLevel.Warning);
+                if (option.IsNotInstalled) AppendLog($"{option.Name}: not installed.");
+                else AppendLog($"{option.Name}: unavailable — {outcome.Issue?.Message}", LogLevel.Warning);
                 break;
             case OutcomeKind.Failed:
                 option.State.Set(SourceScanStatus.Failed, issues: outcome.Issue is null ? [] : [outcome.Issue]);
@@ -881,8 +907,8 @@ public partial class MainViewModel : ObservableObject
         var enabled = SourceOptions.Where(o => o.IsEnabled).ToList();
         if (enabled.Count == 0) ScanSummary = ScanSummaryKind.NoSources;
         else if (enabled.All(o => o.State.Status == SourceScanStatus.Unavailable)) ScanSummary = ScanSummaryKind.AllUnavailable;
-        else if (enabled.Any(o => o.State.HasIssue)) ScanSummary = ScanSummaryKind.CompletedWithIssues;
-        else if (enabled.Any(o => o.State.Status != SourceScanStatus.Succeeded)) ScanSummary = ScanSummaryKind.NeedsScan;
+        else if (enabled.Any(o => o.HasIssue)) ScanSummary = ScanSummaryKind.CompletedWithIssues;
+        else if (enabled.Any(o => o.State.Status != SourceScanStatus.Succeeded && !o.IsNotInstalled)) ScanSummary = ScanSummaryKind.NeedsScan;
         else if (Packages.Any(p => !p.IsActionable)) ScanSummary = ScanSummaryKind.CompletedWithIssues;
         else ScanSummary = UpdateCount > 0 ? ScanSummaryKind.UpdatesAvailable
             : IgnoredCount > 0 ? ScanSummaryKind.IgnoredOnly : ScanSummaryKind.UpToDate;
@@ -890,231 +916,13 @@ public partial class MainViewModel : ObservableObject
         RefreshComputed();
     }
 
-    private async Task RunUpdatesAsync(IReadOnlyList<(PackageUpdate Package, bool Elevated)> selected,
-        CancellationToken cancellationToken, bool interactive = false, bool verifyOnly = false)
-    {
-        Operation = AppOperationKind.Updating;
-        UpdateSummary = null;
-        OperationCompleted = 0;
-        OperationTotal = selected.Count;
-        IsLogVisible = true;
-        AppendLog($"{(verifyOnly ? "Verifying" : "Updating")} {selected.Count} selected package(s).");
-        var updated = 0; var failed = 0; var cancelled = 0; var verificationFailed = 0;
-        var runId = Guid.NewGuid();
-        var history = selected.ToDictionary(i => i.Package.Id, i => new UpdateHistoryEntry(
-            Guid.NewGuid(), runId, DateTimeOffset.Now, null, i.Package.SourceId, i.Package.PackageId,
-            i.Package.Name, i.Package.Repository, i.Package.CurrentVersion, i.Package.AvailableVersion,
-            null, HistoryOutcome.NotStarted, i.Package.Restart, null, null, i.Package.ToolPath, ""));
-        await SaveHistoryAsync(history.Values);
-        var attempted = new HashSet<string>();
-        var succeeded = new HashSet<string>();
-        var verificationOnly = new HashSet<string>();
-        var installedVersions = new Dictionary<string, string?>();
-        var batches = new List<VerificationBatch>();
-        foreach (var group in selected.GroupBy(item => item.Package.SourceId))
-        {
-            var items = new List<(PackageUpdate Package, UpdateRequest Request)>();
-            foreach (var item in group)
-            {
-                var package = item.Package;
-                if (cancellationToken.IsCancellationRequested) break;
-                attempted.Add(package.Id);
-                await SaveHistoryAsync(history[package.Id] with { Outcome = HistoryOutcome.Running });
-                CurrentItem = package.Name;
-                var request = package.ToRequest(item.Elevated, interactive);
-                if (verifyOnly || package.NeedsVerificationOnly)
-                {
-                    verificationOnly.Add(package.Id);
-                    package.Status = UpdateStatus.Verifying;
-                    items.Add((package, request));
-                    continue;
-                }
-                package.Status = UpdateStatus.Updating;
-                package.Restart = RestartState.None;
-                package.VerificationEvidence = null;
-                package.StatusMessage = null;
-                package.CommandOutput = string.Empty;
-                _lastOutput.Remove($"{package.Id}|{ProcessOutputStream.StandardOutput}");
-                _lastOutput.Remove($"{package.Id}|{ProcessOutputStream.StandardError}");
-                package.Restart = RestartState.None;
-                package.VerificationEvidence = null;
-                package.CanRetryElevated = false;
-                using var progress = new BufferedProgress<ProcessOutputEvent>(output => AppendOutput(package, output));
-                try
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var installResult = await UpdateWithElevationRetryAsync(package, request, progress, cancellationToken);
-                    progress.Flush();
-                    package.Restart = installResult.Restart;
-                    await SaveHistoryAsync(history[package.Id] with { Outcome = HistoryOutcome.Running, Restart = package.Restart,
-                        Message = "Installation command completed; awaiting verification.", Output = package.CommandOutput });
-                    package.Status = UpdateStatus.Verifying;
-                    items.Add((package, request));
-                }
-                catch (PackageUpdateCanceledException ex)
-                {
-                    package.Status = UpdateStatus.Cancelled;
-                    package.FailureKind = UpdateFailureKind.Update;
-                    package.StatusMessage = ex.Message;
-                    package.IsSelected = true;
-                    cancelled++;
-                    OperationCompleted++;
-                    AppendLog($"Update cancelled — {ex.Message}", LogLevel.Warning, package.Name);
-                }
-                catch (ElevationDeclinedException ex)
-                {
-                    package.Status = UpdateStatus.Cancelled;
-                    package.FailureKind = UpdateFailureKind.Update;
-                    package.StatusMessage = ex.Message;
-                    package.IsSelected = true;
-                    cancelled++;
-                    OperationCompleted++;
-                    AppendLog(ex.Message, LogLevel.Warning, package.Name);
-                }
-                catch (OperationCanceledException)
-                {
-                    package.Status = UpdateStatus.Cancelled; package.FailureKind = UpdateFailureKind.Update;
-                    package.StatusMessage = "Cancellation requested. Verify the installed state before retrying.";
-                    package.IsSelected = true; cancelled++; OperationCompleted++; break;
-                }
-                catch (Exception ex)
-                {
-                    package.Status = UpdateStatus.Failed;
-                    package.FailureKind = UpdateFailureKind.Update;
-                    package.StatusMessage = ex.Message;
-                    package.CanRetryElevated = ex is SourceException { CanRetryElevated: true };
-                    package.IsSelected = true;
-                    failed++;
-                    OperationCompleted++;
-                    AppendLog($"Update failed — {ex.Message}", LogLevel.Error, package.Name);
-                    if (package.CanRetryElevated)
-                        AppendLog("Retry as administrator is available for this package.",
-                            LogLevel.Warning, package.Name);
-                }
-            }
-            if (items.Count > 0) batches.Add(new(items[0].Package.SourceRef, items[0].Package.ToolContext, items));
-            if (cancellationToken.IsCancellationRequested) break;
-        }
-
-        var outcomes = await Task.WhenAll(batches.Select(async batch =>
-        {
-            try
-            {
-                var results = await batch.Source.VerifyAsync(batch.Items.Select(i => i.Request).ToList(),
-                    batch.Context, cancellationToken);
-                return new VerificationOutcome(batch, results, null, false);
-            }
-            catch (OperationCanceledException) { return new VerificationOutcome(batch, null, null, true); }
-            catch (Exception ex) { return new VerificationOutcome(batch, null, ex, false); }
-        }));
-
-        foreach (var outcome in outcomes)
-        {
-            foreach (var (package, request) in outcome.Batch.Items)
-            {
-                UpdateVerification? result = null;
-                if (outcome.Results?.TryGetValue(request.Identity, out var found) == true) result = found;
-                package.VerificationEvidence = result?.Evidence;
-                installedVersions[package.Id] = result?.InstalledVersion;
-                if (!string.IsNullOrWhiteSpace(result?.InstalledVersion)) package.CurrentVersion = result.InstalledVersion;
-                if (result?.IsSatisfied == true)
-                {
-                    package.Status = verificationOnly.Contains(package.Id) ? UpdateStatus.Verified : UpdateStatus.Updated;
-                    package.StatusMessage = result.Evidence;
-                    if (!string.IsNullOrWhiteSpace(result.InstalledVersion)) package.CurrentVersion = result.InstalledVersion;
-                    package.IsSelected = false;
-                    Packages.Remove(package);
-                    package.PropertyChanged -= OnPackageChanged;
-                    succeeded.Add(package.Id);
-                    updated++;
-                    AppendLog(result.InstalledVersion is { } installed ? $"Installed version verified: {installed}."
-                        : result.Evidence ?? "No longer reported as outdated; installed version not confirmed.", LogLevel.Success, package.Name);
-                }
-                else if (outcome.Results is not null)
-                {
-                    if (result?.StillOutdated is { } info)
-                    {
-                        package.CurrentVersion = info.CurrentVersion;
-                        package.AvailableVersion = info.AvailableVersion;
-                    }
-                    package.Status = UpdateStatus.Failed;
-                    package.FailureKind = result?.StillOutdated is null ? UpdateFailureKind.Verification : UpdateFailureKind.Update;
-                    package.StatusMessage = result?.Evidence ?? "The requested installed version could not be confirmed.";
-                    package.IsSelected = true;
-                    if (package.FailureKind == UpdateFailureKind.Verification) verificationFailed++; else failed++;
-                }
-                else
-                {
-                    package.Status = UpdateStatus.Failed;
-                    package.FailureKind = UpdateFailureKind.Verification;
-                    var prefix = verificationOnly.Contains(package.Id) ? "" : "The update command completed, but ";
-                    package.StatusMessage = outcome.Cancelled
-                        ? $"{prefix}Verification was cancelled."
-                        : $"{prefix}Verification failed: {outcome.Error?.Message}";
-                    package.IsSelected = true;
-                    verificationFailed++;
-                }
-                OperationCompleted++;
-            }
-            if (outcome.Error is not null)
-                AppendLog($"Verification failed — {outcome.Error.Message}", LogLevel.Error,
-                    outcome.Batch.Items[0].Package.Source);
-        }
-        var finishedHistory = new List<UpdateHistoryEntry>();
-        foreach (var (package, _) in selected)
-        {
-            var didStart = attempted.Contains(package.Id);
-            var result = succeeded.Contains(package.Id) ? (verificationOnly.Contains(package.Id) ? HistoryOutcome.Verified : HistoryOutcome.Updated)
-                : !didStart ? HistoryOutcome.NotStarted
-                : package.Status == UpdateStatus.Cancelled ? HistoryOutcome.Cancelled
-                : package.NeedsVerificationOnly ? HistoryOutcome.Unverified : HistoryOutcome.Failed;
-            finishedHistory.Add(history[package.Id] with { FinishedAt = DateTimeOffset.Now, Outcome = result,
-                InstalledVersion = installedVersions.GetValueOrDefault(package.Id), Restart = package.Restart,
-                Evidence = package.VerificationEvidence, Message = package.StatusMessage, Output = package.CommandOutput });
-        }
-        await SaveHistoryAsync(finishedHistory);
-        var verified = verificationOnly.Count(succeeded.Contains);
-        UpdateSummary = new(updated - verified, failed, cancelled, verificationFailed, selected.Count - attempted.Count,
-            selected.Count(i => i.Package.Restart != RestartState.None), verified);
-        ScanSummary = HasSourceIssues ? ScanSummaryKind.CompletedWithIssues
-            : SourceOptions.Any(o => o.IsEnabled && o.State.Status != SourceScanStatus.Succeeded) ? ScanSummaryKind.NeedsScan
-            : UpdateCount == 0 ? ScanSummaryKind.UpdatesCompleted : ScanSummaryKind.UpdatesAvailable;
-        AppendLog(cancellationToken.IsCancellationRequested ? "Update run cancelled." : "Update run finished.",
-            failed + verificationFailed + cancelled > 0 ? LogLevel.Warning : LogLevel.Success);
-        RefreshComputed();
-    }
-
-    private async Task<UpdateResult> UpdateWithElevationRetryAsync(PackageUpdate package, UpdateRequest request,
-        IProgress<ProcessOutputEvent> progress, CancellationToken cancellationToken)
-    {
-        try
-        {
-            return await package.SourceRef.UpdateAsync(request, package.ToolContext, progress, cancellationToken);
-        }
-        catch (SourceException ex) when (!request.Elevated && ex.CanRetryElevated
-            && !cancellationToken.IsCancellationRequested)
-        {
-            AppendLog("Retrying with administrator approval…", LogLevel.Warning, package.Name);
-            try
-            {
-                return await package.SourceRef.UpdateAsync(request with { Elevated = true },
-                    package.ToolContext, progress, cancellationToken);
-            }
-            catch (SourceException elevatedEx) when (elevatedEx.CanRetryElevated)
-            {
-                // Elevation was already tried: offering another administrator retry is misleading.
-                throw new SourceException(elevatedEx.Kind, elevatedEx.Message, canRetryElevated: false);
-            }
-        }
-    }
-
     private int ReplacePackages(SourceOptionViewModel option, IReadOnlyList<PackageInfo> infos)
     {
-        RemovePackages(option.Id);
+        RemovePackages(option.Key);
         var ignored = _settings.GetIgnoredUpdates();
-        var visible = infos.Where(info => !IsIgnored(ignored, option.Id, info)).ToList();
-        _detectedBySource[option.Id] = infos.Count;
-        _ignoredBySource[option.Id] = infos.Count - visible.Count;
+        var visible = infos.Where(info => !IsIgnored(ignored, option.Key, info)).ToList();
+        _detectedBySource[option.Key] = infos.Count;
+        _ignoredBySource[option.Key] = infos.Count - visible.Count;
         foreach (var info in visible)
         {
             var package = new PackageUpdate
@@ -1130,6 +938,7 @@ public partial class MainViewModel : ObservableObject
                 Status = UpdateStatus.Pending,
                 ScanWarning = info.StatusMessage,
                 Repository = info.Repository,
+                Architecture = info.Architecture,
                 HasExactIdentity = info.HasExactIdentity,
                 RequiresUnknownVersionConsent = info.RequiresUnknownVersionConsent,
                 AllowUnknownVersion = IncludeUnknownVersions,
@@ -1142,29 +951,29 @@ public partial class MainViewModel : ObservableObject
         return infos.Count - visible.Count;
     }
 
-    private void RemovePackages(SourceId sourceId)
+    private void RemovePackages(SourceInstanceKey sourceId)
     {
         _detectedBySource.Remove(sourceId);
         _ignoredBySource.Remove(sourceId);
-        foreach (var package in Packages.Where(p => p.SourceId == sourceId).ToList())
+        foreach (var package in Packages.Where(p => p.InstanceKey == sourceId).ToList())
         {
             package.PropertyChanged -= OnPackageChanged;
             Packages.Remove(package);
         }
-        if (SelectedPackage?.SourceId == sourceId) SelectedPackage = null;
+        if (SelectedPackage?.InstanceKey == sourceId) SelectedPackage = null;
     }
 
-    private static bool IsIgnored(IReadOnlySet<string> ignored, SourceId sourceId, PackageInfo info) =>
+    private static bool IsIgnored(IReadOnlySet<string> ignored, SourceInstanceKey sourceId, PackageInfo info) =>
         IgnoreRuleKey.IsIgnored(ignored, sourceId, info);
 
     private bool IsCurrentPackage(PackageUpdate? package) => package is not null && Packages.Contains(package)
-        && SourceOptions.Any(option => option.Id == package.SourceId && option.IsEnabled
+        && SourceOptions.Any(option => option.Key == package.InstanceKey && option.IsEnabled
             && ContextMatches(option.ToolContext, package.ToolContext)
             && option.State.Status is SourceScanStatus.Succeeded or SourceScanStatus.Partial);
 
     private void InvalidateSource(SourceOptionViewModel option)
     {
-        RemovePackages(option.Id);
+        RemovePackages(option.Key);
         option.State.Set(option.IsEnabled ? SourceScanStatus.NotScanned : SourceScanStatus.Disabled);
         option.Refresh();
     }
@@ -1173,6 +982,7 @@ public partial class MainViewModel : ObservableObject
         left is not null && right is not null
         && string.Equals(left.ExecutablePath, right.ExecutablePath, StringComparison.OrdinalIgnoreCase)
         && left.Version == right.Version
+        && left.RuntimeIdentity == right.RuntimeIdentity
         && left.PathEntries.SequenceEqual(right.PathEntries, StringComparer.OrdinalIgnoreCase)
         && (left.PrefixArguments ?? []).SequenceEqual(right.PrefixArguments ?? [], StringComparer.Ordinal);
 
@@ -1195,7 +1005,7 @@ public partial class MainViewModel : ObservableObject
         }
         try
         {
-            _settings.SetSourceEnabled(option.Id, option.IsEnabled);
+            _settings.SetSourceEnabled(option.Key, option.IsEnabled);
             InvalidateSource(option);
             DeriveScanSummary(log: false);
         }
@@ -1228,6 +1038,7 @@ public partial class MainViewModel : ObservableObject
     private void RefreshComputed()
     {
         OnPropertyChanged(nameof(IsBusy));
+        OnPropertyChanged(nameof(IsUpdating));
         OnPropertyChanged(nameof(UpdateCount));
         OnPropertyChanged(nameof(DetectedCount));
         OnPropertyChanged(nameof(IgnoredCount));
@@ -1274,8 +1085,4 @@ public partial class MainViewModel : ObservableObject
     private enum OutcomeKind { Report, Unavailable, Failed, Cancelled }
     private sealed record SourceOutcome(SourceOptionViewModel Option, OutcomeKind Kind,
         SourceScanReport? Report = null, SourceIssue? Issue = null);
-    private sealed record VerificationBatch(IPackageSource Source, ToolContext Context,
-        List<(PackageUpdate Package, UpdateRequest Request)> Items);
-    private sealed record VerificationOutcome(VerificationBatch Batch,
-        IReadOnlyDictionary<string, UpdateVerification>? Results, Exception? Error, bool Cancelled);
 }

@@ -8,6 +8,14 @@ public abstract class PackageSourceBase(IToolResolver resolver, IProcessRunner r
     public SourceId Id => Descriptor.Id;
     public string Name => Descriptor.Name;
     public virtual bool SupportsCacheClear => false;
+    public virtual bool SupportsWindowsElevation => true;
+    public virtual int MaxParallelUpdates => 1;
+    public virtual bool UsesWindowsInstaller(IReadOnlyList<UpdateRequest> requests) => false;
+    public virtual int UpdateOrder(UpdateRequest request) => 0;
+    public virtual bool RunsAlone(UpdateRequest request) => false;
+    public virtual Task<IReadOnlySet<string>> PlanElevationAsync(IReadOnlyList<UpdateRequest> requests,
+        ToolContext context, CancellationToken cancellationToken = default) =>
+        Task.FromResult<IReadOnlySet<string>>(new HashSet<string>());
     protected virtual IReadOnlyList<string> VersionArguments => ["--version"];
 
     public virtual async Task<SourceProbe> ProbeAsync(CancellationToken cancellationToken = default)
@@ -27,11 +35,9 @@ public abstract class PackageSourceBase(IToolResolver resolver, IProcessRunner r
                 return SourceProbe.Unavailable(new SourceIssue(SourceIssueKind.Configuration,
                     $"{Name} was found but could not be used: {SourceSupport.ErrorText(result)}",
                     "Check the executable and its runtime dependencies."));
-            var version = result.StdOut.Trim();
-            if (string.IsNullOrWhiteSpace(version)) version = result.StdErr.Trim();
             return SourceProbe.Available(new ToolContext(
                 resolution.Tool.Path,
-                version.Split('\n', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim() ?? "Available",
+                ReadVersion(result),
                 resolution.Tool.Origin, resolution.Tool.PathEntries, resolution.Tool.PrefixArguments));
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -39,6 +45,12 @@ public abstract class PackageSourceBase(IToolResolver resolver, IProcessRunner r
             return SourceProbe.Unavailable(new SourceIssue(SourceIssueKind.Configuration,
                 $"{Name} could not be started: {ex.Message}", "Review its executable in Sources."));
         }
+    }
+
+    protected virtual string ReadVersion(ProcessResult result)
+    {
+        var version = string.IsNullOrWhiteSpace(result.StdOut) ? result.StdErr : result.StdOut;
+        return version.Trim().Split('\n', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim() ?? "Available";
     }
 
     public abstract Task<SourceScanReport> ScanAsync(ToolContext context, IProgress<SourcePhase>? progress = null,
@@ -116,6 +128,9 @@ public sealed class SourceException(SourceIssueKind kind, string message, bool c
 }
 
 public sealed class PackageUpdateCanceledException(string message) : Exception(message);
+
+/// <summary>The installer refuses to run with administrator rights and must be started without them.</summary>
+public sealed class ElevationProhibitedException(string message) : Exception(message);
 
 public sealed class ElevationDeclinedException()
     : Exception("Administrator approval was declined; the update did not run.");
